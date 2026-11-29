@@ -61,6 +61,11 @@ cases=(
     retry-long
     lifecycle
     volume
+    gain-failures
+    gain-saved
+    wired-first
+    pcm-range
+    malformed-output
     write-error
     position
     output-config

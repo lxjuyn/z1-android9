@@ -92,6 +92,12 @@ struct z1_stream_out {
     struct mixer *gain_mixer;
     struct mixer_ctl *playback_gain;
     struct mixer_ctl *speaker_gain;
+    struct mixer_ctl *speaker_boost;
+    struct mixer_ctl *headphone;
+    int saved_headphone;
+    int saved_speaker_gain;
+    int saved_speaker_boost;
+    int gain_mode;
     int saved_playback_gain;
     bool gain_active;
     bool restore_pending;
@@ -206,46 +212,73 @@ static int out_set_format(struct audio_stream *s, audio_format_t f)
 
 /* Only the primary playback PCM can be active on card 0. Hold the stream
  * mutex across mixer changes, route selection and each PCM write. */
+static bool speaker_high_enabled(void);
+
 static int restore_output_gain(struct z1_stream_out *o)
 {
     if (!o->gain_mixer)
         return 0;
     if (o->gain_active) {
         o->restore_pending = true;
-        int analog = mixer_ctl_set_value(o->speaker_gain, 0, 0);
+        /* Clear boost first; restore it only after the base gain and DL gain.
+         * The codec additionally gates speaker gain against the jack route. */
+        int clear = mixer_ctl_set_value(o->speaker_boost, 0, 0);
+        int analog = mixer_ctl_set_value(o->speaker_gain, 0, o->saved_speaker_gain);
         int digital = mixer_ctl_set_value(o->playback_gain, 0, o->saved_playback_gain);
-        if (analog < 0 || digital < 0)
+        int route = mixer_ctl_set_value(o->headphone, 0, o->saved_headphone);
+        int boost = clear < 0 || analog < 0 || digital < 0 || route < 0 ? -EIO :
+            mixer_ctl_set_value(o->speaker_boost, 0, o->saved_speaker_boost);
+        if (boost < 0)
             return -EIO;
     }
     mixer_close(o->gain_mixer);
     o->gain_mixer = NULL;
     o->gain_active = false;
     o->restore_pending = false;
+    o->gain_mode = -1;
     return 0;
 }
 
-static int select_output_gain(struct z1_stream_out *o, audio_devices_t device)
+/* high is sampled once per write so the analog and PCM gains agree. */
+static int select_output_gain(struct z1_stream_out *o, audio_devices_t device,
+                              bool high)
 {
+    int mode = device == AUDIO_DEVICE_OUT_SPEAKER ? (high ? 1 : 0) : 2;
     if (o->restore_pending && restore_output_gain(o))
         return -EIO;
-    if (device != AUDIO_DEVICE_OUT_SPEAKER)
-        return restore_output_gain(o);
-    if (o->gain_active)
+    if (!o->gain_mixer) {
+        o->gain_mixer = mixer_open(Z1_PCM_CARD);
+        if (!o->gain_mixer)
+            return -ENODEV;
+        o->playback_gain = mixer_get_ctl_by_name(o->gain_mixer, "Playback Volume");
+        o->speaker_gain = mixer_get_ctl_by_name(o->gain_mixer, "Z1 Speaker Gain Switch");
+        o->speaker_boost = mixer_get_ctl_by_name(o->gain_mixer, "Z1 Speaker Boost Switch");
+        o->headphone = mixer_get_ctl_by_name(o->gain_mixer, "Headphone Switch");
+        if (!o->speaker_gain || !o->playback_gain || !o->speaker_boost || !o->headphone)
+            goto fail;
+        o->saved_headphone = mixer_ctl_get_value(o->headphone, 0);
+        o->saved_playback_gain = mixer_ctl_get_value(o->playback_gain, 0);
+        o->saved_speaker_gain = mixer_ctl_get_value(o->speaker_gain, 0);
+        o->saved_speaker_boost = mixer_ctl_get_value(o->speaker_boost, 0);
+        if (o->saved_headphone < 0 || o->saved_playback_gain < 0 || o->saved_speaker_gain < 0 ||
+            o->saved_speaker_boost < 0)
+            goto fail;
+        o->gain_active = true;
+        o->gain_mode = -1;
+    }
+    if (o->gain_mode == mode)
         return 0;
-    o->gain_mixer = mixer_open(Z1_PCM_CARD);
-    if (!o->gain_mixer)
-        return -ENODEV;
-    o->playback_gain = mixer_get_ctl_by_name(o->gain_mixer, "Playback Volume");
-    o->speaker_gain = mixer_get_ctl_by_name(o->gain_mixer, "Z1 Speaker Gain Switch");
-    if (!o->speaker_gain || !o->playback_gain)
+    /* Any route containing headphones bypasses all speaker enhancement.
+     * Retain the snapshot until standby, even while visiting a wired route. */
+    if (mixer_ctl_set_value(o->speaker_boost, 0, 0) < 0 ||
+        mixer_ctl_set_value(o->speaker_gain, 0, 0) < 0 ||
+        mixer_ctl_set_value(o->headphone, 0, mode == 2 ? 1 : 0) < 0 ||
+        (mode != 2 && mixer_ctl_set_value(o->speaker_gain, 0, 1) < 0) ||
+        mixer_ctl_set_value(o->playback_gain, 0,
+                            mode == 2 ? o->saved_playback_gain : 0xffff) < 0 ||
+        (mode == 1 && mixer_ctl_set_value(o->speaker_boost, 0, 1) < 0))
         goto fail;
-    o->saved_playback_gain = mixer_ctl_get_value(o->playback_gain, 0);
-    if (o->saved_playback_gain < 0)
-        goto fail;
-    o->gain_active = true;
-    if (mixer_ctl_set_value(o->playback_gain, 0, 61440) < 0 ||
-        mixer_ctl_set_value(o->speaker_gain, 0, 1) < 0)
-        goto fail;
+    o->gain_mode = mode;
     return 0;
 fail:
     restore_output_gain(o);
@@ -275,7 +308,7 @@ static int out_set_device(struct audio_stream *s, audio_devices_t device)
     struct z1_stream_out *o = (struct z1_stream_out *)s;
     pthread_mutex_lock(&o->lock);
     __atomic_store_n(&o->device, device, __ATOMIC_RELAXED);
-    int rc = o->pcm ? select_output_gain(o, device) : restore_output_gain(o);
+    int rc = o->pcm ? select_output_gain(o, device, speaker_high_enabled()) : restore_output_gain(o);
     pthread_mutex_unlock(&o->lock);
     return rc;
 }
@@ -368,12 +401,22 @@ static ssize_t out_write(struct audio_stream_out *stream, const void *buffer, si
 {
     struct z1_stream_out *o = (struct z1_stream_out *)stream;
     int rc;
+    if (!buffer || !bytes || !o->frame_bytes || bytes % o->frame_bytes)
+        return -EINVAL;
     pthread_mutex_lock(&o->lock);
+    bool high = o->device == AUDIO_DEVICE_OUT_SPEAKER && speaker_high_enabled();
     rc = pcm_ensure_open(o);
-    if (!rc) rc = select_output_gain(o, o->device);
+    if (!rc) rc = select_output_gain(o, o->device, high);
+    if (!rc && high) {
+        /* ACCDET may move the shared HP path before AudioFlinger sends its
+         * routing callback. Respect that event instead of fighting the jack. */
+        int wired = mixer_ctl_get_value(o->headphone, 0);
+        if (wired < 0) rc = -EIO;
+        else if (wired) high = false;
+    }
     /* The persisted mode also applies when Android omits the vendor callback. */
     if (rc == 0 && o->device == AUDIO_DEVICE_OUT_SPEAKER &&
-        !speaker_high_enabled()) {
+        high) {
         if (bytes % sizeof(int16_t))
             rc = -EINVAL;
         else if (bytes > o->scaled_bytes) {
@@ -387,8 +430,30 @@ static ssize_t out_write(struct audio_stream_out *stream, const void *buffer, si
         }
         if (!rc && bytes) {
             const int16_t *pcm = buffer;
-            for (size_t i = 0; i < bytes / sizeof(*pcm); ++i)
-                o->scaled[i] = pcm[i] / 2;
+            /* +1.94 dB where there is headroom, linked across both channels.
+             * Reduce the whole block's gain before multiplication if a peak
+             * would clip. Full-scale blocks retain unity PCM gain plus the
+             * +4 dB analog boost. Never modify AudioFlinger's input buffer. */
+            int32_t gain = 5 * 65536 / 4;
+            int32_t positive = 0, negative = 0;
+            for (size_t i = 0; i < bytes / sizeof(*pcm); ++i) {
+                if (pcm[i] > positive) positive = pcm[i];
+                if (pcm[i] < negative) negative = pcm[i];
+            }
+            if (positive) {
+                int64_t limit = (32767LL * 65536) / positive;
+                if (limit < gain) gain = limit;
+            }
+            if (negative) {
+                int64_t limit = (32768LL * 65536) / -negative;
+                if (limit < gain) gain = limit;
+            }
+            for (size_t i = 0; i < bytes / sizeof(*pcm); ++i) {
+                int32_t sample = (int32_t)(((int64_t)pcm[i] * gain) / 65536);
+                if (sample > INT16_MAX) sample = INT16_MAX;
+                if (sample < INT16_MIN) sample = INT16_MIN;
+                o->scaled[i] = sample;
+            }
             buffer = o->scaled;
         }
     }

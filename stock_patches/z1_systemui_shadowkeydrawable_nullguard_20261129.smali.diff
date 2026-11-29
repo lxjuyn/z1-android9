@@ -1,0 +1,88 @@
+diff -ruN /tmp/z1_r7_check/sysui_orig/com/android/systemui/statusbar/phone/ShadowKeyDrawable.smali /tmp/z1_r7_check/sysui/com/android/systemui/statusbar/phone/ShadowKeyDrawable.smali
+--- /tmp/z1_r7_check/sysui_orig/com/android/systemui/statusbar/phone/ShadowKeyDrawable.smali	2026-11-29 17:28:16.959498925 +0800
++++ /tmp/z1_r7_check/sysui/com/android/systemui/statusbar/phone/ShadowKeyDrawable.smali	2026-11-29 17:39:23.930555993 +0800
+@@ -120,6 +120,16 @@
+ 
+     move-result v2
+ 
++    if-lez v1, :cond_z1_skip
++
++    if-lez v2, :cond_z1_skip
++
++    iget-object v3, v0, Lcom/android/systemui/statusbar/phone/ShadowKeyDrawable;->mState:Lcom/android/systemui/statusbar/phone/ShadowKeyDrawable$ShadowDrawableState;
++
++    iget-object v3, v3, Lcom/android/systemui/statusbar/phone/ShadowKeyDrawable$ShadowDrawableState;->mChildState:Landroid/graphics/drawable/Drawable$ConstantState;
++
++    if-eqz v3, :cond_z1_skip
++
+     .line 136
+     sget-object v3, Landroid/graphics/Bitmap$Config;->ARGB_8888:Landroid/graphics/Bitmap$Config;
+ 
+@@ -127,6 +137,19 @@
+ 
+     move-result-object v3
+ 
++    if-nez v3, :cond_z1_have_bmp
++
++    :cond_z1_skip
++    iget-object v0, v0, Lcom/android/systemui/statusbar/phone/ShadowKeyDrawable;->mState:Lcom/android/systemui/statusbar/phone/ShadowKeyDrawable$ShadowDrawableState;
++
++    const/4 v1, 0x0
++
++    iput-object v1, v0, Lcom/android/systemui/statusbar/phone/ShadowKeyDrawable$ShadowDrawableState;->mLastDrawnBitmap:Landroid/graphics/Bitmap;
++
++    return-void
++
++    :cond_z1_have_bmp
++
+     .line 137
+     new-instance v4, Landroid/graphics/Canvas;
+ 
+@@ -369,6 +392,11 @@
+ 
+     move-result-object v1
+ 
++    if-nez v1, :cond_z1_hw_ok
++
++    move-object v1, v3
++
++    :cond_z1_hw_ok
+     .line 175
+     iget-object v0, v0, Lcom/android/systemui/statusbar/phone/ShadowKeyDrawable;->mState:Lcom/android/systemui/statusbar/phone/ShadowKeyDrawable$ShadowDrawableState;
+ 
+@@ -420,8 +448,15 @@
+ 
+     iget-object v1, v1, Lcom/android/systemui/statusbar/phone/ShadowKeyDrawable$ShadowDrawableState;->mLastDrawnBitmap:Landroid/graphics/Bitmap;
+ 
+-    if-nez v1, :cond_14
++    if-eqz v1, :cond_z1_regen
+ 
++    invoke-virtual {v1}, Landroid/graphics/Bitmap;->isRecycled()Z
++
++    move-result v1
++
++    if-eqz v1, :cond_14
++
++    :cond_z1_regen
+     .line 86
+     invoke-direct {p0}, Lcom/android/systemui/statusbar/phone/ShadowKeyDrawable;->regenerateBitmapCache()V
+ 
+@@ -431,6 +466,18 @@
+ 
+     iget-object v1, v1, Lcom/android/systemui/statusbar/phone/ShadowKeyDrawable$ShadowDrawableState;->mLastDrawnBitmap:Landroid/graphics/Bitmap;
+ 
++    if-eqz v1, :cond_z1_draw_end
++
++    invoke-virtual {v1}, Landroid/graphics/Bitmap;->isRecycled()Z
++
++    move-result v2
++
++    if-eqz v2, :cond_z1_draw_bmp
++
++    :cond_z1_draw_end
++    return-void
++
++    :cond_z1_draw_bmp
+     const/4 v2, 0x0
+ 
+     iget-object v3, p0, Lcom/android/systemui/statusbar/phone/ShadowKeyDrawable;->mPaint:Landroid/graphics/Paint;

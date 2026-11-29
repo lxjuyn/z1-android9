@@ -21,15 +21,18 @@ set_one() {
     [ "$rc" -eq 0 ] || failures=$((failures + 1))
 }
 
-# Playback path: DL1 -> DAC -> class-D speaker. The jack event can suppress
-# Speaker independently through DAPM when headphones are inserted.
+# Z1 playback: DL1 -> DAC -> HP Driver -> GPIO140 external amplifier.
+# The internal class-D Speaker Volume is unused on this board. The jack
+# event can suppress Speaker independently through DAPM.
 set_one "Speaker Route Switch" 1
 set_one "Speaker Switch" 1
 set_one "Speaker Volume" 1
 
 # Headphone path remains available for the wired hearing-aid routes.
 set_one "Headphone Switch" 1
-set_one "Headphone Volume" 18
+# Actual AUDTOP_CON5 PGA: 0..7 = -14..0 dB. Keep wired baseline -10 dB.
+# The primary HAL selects speaker-only Stock/High gains during playback.
+set_one "Headphone Volume" 2
 
 # Capture path: AWB memory interface -> ADDA uplink -> MT6323 MIC1.
 set_one "AWB Source" MIC

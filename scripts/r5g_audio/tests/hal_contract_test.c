@@ -39,10 +39,12 @@ static const unsigned char samples[16] = {
     } \
 } while (0)
 
-static const char *mode_property = "1";
+static const char *mode_property = "0";
+static unsigned int property_reads;
 int __system_property_get(const char *key, char *value)
 {
     CHECK(!strcmp(key, "persist.sys.z1.spk_high"), "persistent property key");
+    property_reads++;
     strcpy(value, mode_property);
     return strlen(value);
 }
@@ -52,18 +54,36 @@ int *__errno(void) { return &mock_errno; }
 struct mixer { int card; };
 struct mixer_ctl { int value; };
 static struct mixer output_mixer;
-static struct mixer_ctl playback_gain = {54321}, speaker_gain = {0};
-struct mixer *mixer_open(unsigned int card) { return &output_mixer; }
-void mixer_close(struct mixer *m) { (void)m; }
+static struct mixer_ctl playback_gain = {54321}, speaker_gain = {0}, speaker_boost = {0}, headphone_switch = {1};
+static struct mixer_ctl *fail_read_ctl, *fail_write_ctl;
+static unsigned int fail_read_count, fail_write_count;
+static int missing_boost;
+static unsigned int mixer_opens, mixer_closes;
+
+struct mixer *mixer_open(unsigned int card) { mixer_opens++; return &output_mixer; }
+void mixer_close(struct mixer *m) { (void)m; mixer_closes++; }
 struct mixer_ctl *mixer_get_ctl_by_name(struct mixer *m, const char *name)
 {
+    if (!strcmp(name, "Headphone Switch")) return &headphone_switch;
     if (!strcmp(name, "Playback Volume")) return &playback_gain;
     if (!strcmp(name, "Z1 Speaker Gain Switch")) return &speaker_gain;
+    if (!strcmp(name, "Z1 Speaker Boost Switch")) return missing_boost ? NULL : &speaker_boost;
     return NULL;
 }
-int mixer_ctl_get_value(struct mixer_ctl *ctl, unsigned int id) { return ctl->value; }
+int mixer_ctl_get_value(struct mixer_ctl *ctl, unsigned int id)
+{
+    if (ctl == fail_read_ctl && fail_read_count) {
+        fail_read_count--;
+        return -EIO;
+    }
+    return ctl->value;
+}
 int mixer_ctl_set_value(struct mixer_ctl *ctl, unsigned int id, int value)
 {
+    if (ctl == fail_write_ctl && fail_write_count) {
+        fail_write_count--;
+        return -EIO;
+    }
     ctl->value = value;
     return 0;
 }
@@ -274,42 +294,227 @@ static void volume_case(struct audio_hw_device *dev, struct audio_stream_out *ou
     CHECK(open_calls == 0 && write_calls == 0, "volume callbacks do not touch PCM");
     device_ready = 1;
     const int16_t original[] = {-32768, -7, -2, -1, 0, 1, 7, 32767};
-    const int16_t half[] = {-16384, -3, -1, 0, 0, 0, 3, 16383};
+    const int16_t quiet[] = {-1000, -800, -1, -4, 0, 4, 800, 1000};
+    const int16_t boosted[] = {-1250, -1000, -1, -5, 0, 5, 1000, 1250};
+    int16_t immutable[8];
+    memcpy(immutable, quiet, sizeof(quiet));
     mode_property = "";
-    dev->set_parameters(dev, "z1_speaker_high_volume=0");
-    out->write(out, original, sizeof(original));
-    CHECK(playback_gain.value == 61440 && speaker_gain.value == 1, "stock speaker mixer gains");
-    CHECK(!memcmp(last_data, half, sizeof(half)), "default speaker half amplitude");
+    CHECK(out->write(out, original, sizeof(original)) == sizeof(original),
+          "default normal speaker write succeeds");
+    CHECK(playback_gain.value == 65535 && speaker_gain.value == 1 && speaker_boost.value == 0 && headphone_switch.value == 0,
+          "normal speaker selects full digital and Stock analog gain");
+    CHECK(!memcmp(last_data, original, sizeof(original)), "normal speaker preserves full PCM amplitude");
+    unsigned int reads_before = property_reads;
     mode_property = "1";
-    dev->set_parameters(dev, "z1_speaker_high_volume=1");
-    out->write(out, original, sizeof(original));
-    CHECK(!memcmp(last_data, original, sizeof(original)), "hot full-scale speaker");
+    CHECK(out->write(out, quiet, sizeof(quiet)) == sizeof(quiet), "live high mode write succeeds");
+    CHECK(property_reads == reads_before + 1, "one property snapshot per PCM block");
+    CHECK(playback_gain.value == 65535 && speaker_gain.value == 1 && speaker_boost.value == 1 && headphone_switch.value == 0,
+          "live high mode selects maximum analog gain");
+    CHECK(!memcmp(last_data, boosted, sizeof(boosted)), "quiet high-mode block receives clean 5/4 boost");
+    CHECK(!memcmp(quiet, immutable, sizeof(quiet)), "HAL never modifies caller PCM");
+    headphone_switch.value = 1; /* ACCDET can arrive before framework routing. */
+    CHECK(out->write(out, quiet, sizeof(quiet)) == sizeof(quiet),
+          "high playback tolerates an asynchronous jack insertion");
+    CHECK(headphone_switch.value == 1 && !memcmp(last_data, quiet, sizeof(quiet)),
+          "jack insertion immediately bypasses PCM boost without fighting the jack pin");
+    headphone_switch.value = 0;
+    fail_read_ctl = &headphone_switch;
+    fail_read_count = 1;
+    unsigned int writes_before = write_calls;
+    CHECK(out->write(out, quiet, sizeof(quiet)) < 0 && write_calls == writes_before,
+          "unknown jack state refuses boosted PCM submission");
+    fail_read_ctl = NULL;
+    CHECK(out->write(out, quiet, sizeof(quiet)) == sizeof(quiet) &&
+          !memcmp(last_data, boosted, sizeof(boosted)),
+          "jack read failure recovers on the next write");
+    CHECK(out->write(out, original, sizeof(original)) == sizeof(original), "rail block succeeds");
+    CHECK(!memcmp(last_data, original, sizeof(original)), "linked peak limiter preserves full-scale rails without wrap");
+    const int16_t asymmetric[] = {30000, -1000, 1000, -20000, 0, -1, 2, 800};
+    const int16_t limited[] = {32766, -1092, 1092, -21844, 0, -1, 2, 873};
+    CHECK(out->write(out, asymmetric, sizeof(asymmetric)) == sizeof(asymmetric),
+          "near-rail asymmetric stereo block succeeds");
+    CHECK(!memcmp(last_data, limited, sizeof(limited)),
+          "one channel peak limits the whole block without clipping or stereo imbalance");
     mode_property = "0";
-    out->write(out, original, sizeof(original));
-    CHECK(!memcmp(last_data, half, sizeof(half)),
-          "active speaker follows persisted normal mode without a HAL callback");
+    out->write(out, quiet, sizeof(quiet));
+    CHECK(speaker_boost.value == 0 && speaker_gain.value == 1 && playback_gain.value == 65535,
+          "active normal mode restores Stock analog gain without a callback");
+    CHECK(!memcmp(last_data, quiet, sizeof(quiet)), "live normal mode removes digital boost");
     mode_property = "1";
-    out->write(out, original, sizeof(original));
-    CHECK(!memcmp(last_data, original, sizeof(original)),
-          "active speaker follows persisted high mode without a HAL callback");
-    mode_property = "0";
-    out->common.set_parameters(&out->common, "z1_speaker_high_volume=0;routing=8");
-    out->write(out, original, sizeof(original));
-    CHECK(playback_gain.value == 54321 && speaker_gain.value == 0, "restore previous gain on headphones");
-    CHECK(!memcmp(last_data, original, sizeof(original)), "headphones bypass speaker cap");
+    CHECK(out->common.set_parameters(&out->common, "routing=8") == 0,
+          "headphone routing succeeds while high property remains enabled");
+    out->write(out, quiet, sizeof(quiet));
+    CHECK(playback_gain.value == 54321 && speaker_gain.value == 0 && speaker_boost.value == 0 && headphone_switch.value == 1,
+          "headphone routing restores digital and clears both speaker switches");
+    CHECK(!memcmp(last_data, quiet, sizeof(quiet)), "headphones never receive speaker PCM boost");
+    CHECK(out->common.set_parameters(&out->common, "routing=10") == 0,
+          "combined speaker/headphone routing succeeds");
+    out->write(out, quiet, sizeof(quiet));
+    CHECK(speaker_gain.value == 0 && speaker_boost.value == 0 &&
+          !memcmp(last_data, quiet, sizeof(quiet)), "combined route cannot boost headphones");
     out->common.set_parameters(&out->common, "routing=2");
-    out->write(out, original, sizeof(original));
-    CHECK(!memcmp(last_data, half, sizeof(half)), "route switch restores cap");
-    CHECK(out->common.standby(&out->common) == 0, "active speaker enters standby");
-    CHECK(playback_gain.value == 54321 && speaker_gain.value == 0,
-          "standby restores previous playback gain and clears speaker PGA");
-    CHECK(out->write(out, original, sizeof(original)) == (ssize_t)sizeof(original),
-          "speaker resumes after standby");
-    CHECK(playback_gain.value == 61440 && speaker_gain.value == 1 &&
-          !memcmp(last_data, half, sizeof(half)),
-          "speaker reapplies stock hardware gains and half-amplitude PCM");
-    printf("volume callbacks checked at 0.0, 0.4, and 1.0; failures=%d\n", failures);
+    out->write(out, quiet, sizeof(quiet));
+    CHECK(speaker_gain.value == 1 && speaker_boost.value == 1 &&
+          !memcmp(last_data, boosted, sizeof(boosted)), "speaker return reapplies live high gains");
+    CHECK(out->common.standby(&out->common) == 0, "speaker enters standby");
+    CHECK(playback_gain.value == 54321 && speaker_gain.value == 0 && speaker_boost.value == 0 && headphone_switch.value == 1,
+          "standby restores all initial mixer controls");
+    mode_property = "0";
+    CHECK(out->write(out, original, sizeof(original)) == sizeof(original), "speaker resumes");
+    CHECK(playback_gain.value == 65535 && speaker_gain.value == 1 && speaker_boost.value == 0 &&
+          !memcmp(last_data, original, sizeof(original)), "resumed normal playback remains full amplitude");
+    printf("volume: full Stock normal, live high boost, linked limiter, headset isolation\n");
 }
+static void gain_failure_case(struct audio_stream_out *out)
+{
+    device_ready = 1;
+    mode_property = "1";
+    unsigned int writes_before = write_calls;
+    missing_boost = 1;
+    CHECK(write_audio(out) < 0 && write_calls == writes_before,
+          "missing Boost control refuses playback rather than leaking speaker gain");
+    CHECK(playback_gain.value == 54321 && speaker_gain.value == 0 && speaker_boost.value == 0,
+          "missing control makes no mixer changes");
+    missing_boost = 0;
+    CHECK(write_audio(out) == sizeof(samples), "mixer acquisition recovers after missing control");
+    CHECK(out->common.standby(&out->common) == 0, "reset after missing control recovery");
+
+    struct mixer_ctl *controls[] = {&playback_gain, &speaker_gain, &speaker_boost, &headphone_switch};
+    for (unsigned int i = 0; i < 4; i++) {
+        fail_read_ctl = controls[i];
+        fail_read_count = 1;
+        writes_before = write_calls;
+        CHECK(write_audio(out) < 0 && write_calls == writes_before,
+              "failed mixer snapshot blocks PCM submission");
+        CHECK(playback_gain.value == 54321 && speaker_gain.value == 0 && speaker_boost.value == 0 && headphone_switch.value == 1,
+              "snapshot failure preserves original mixer values");
+        fail_read_ctl = NULL;
+        CHECK(write_audio(out) == sizeof(samples), "read failure is retryable");
+        CHECK(out->common.standby(&out->common) == 0, "standby after read failure recovery");
+    }
+    for (unsigned int i = 0; i < 4; i++) {
+        fail_write_ctl = controls[i];
+        fail_write_count = 1;
+        writes_before = write_calls;
+        CHECK(write_audio(out) < 0 && write_calls == writes_before,
+              "mixer write failure prevents PCM submission");
+        fail_write_ctl = NULL;
+        CHECK(out->common.standby(&out->common) == 0, "rollback retry succeeds after mixer write failure");
+        CHECK(playback_gain.value == 54321 && speaker_gain.value == 0 && speaker_boost.value == 0 && headphone_switch.value == 1,
+              "rollback restores all controls after a partial mixer write");
+        CHECK(write_audio(out) == sizeof(samples), "write failure does not latch playback off");
+        CHECK(out->common.standby(&out->common) == 0, "standby after write failure recovery");
+    }
+    fail_write_ctl = &speaker_boost;
+    fail_write_count = 2;
+    writes_before = write_calls;
+    CHECK(write_audio(out) < 0 && write_calls == writes_before,
+          "failed selection plus failed rollback blocks PCM");
+    fail_write_ctl = NULL;
+    CHECK(write_audio(out) == sizeof(samples),
+          "pending restoration retries before the next gain selection");
+    CHECK(out->common.standby(&out->common) == 0, "pending restoration finishes cleanly");
+    CHECK(playback_gain.value == 54321 && speaker_gain.value == 0 && speaker_boost.value == 0,
+          "pending restoration retains the original snapshot");
+    CHECK(write_audio(out) == sizeof(samples), "high mode active before failed headphone route");
+    fail_write_ctl = &speaker_boost;
+    fail_write_count = 1;
+    CHECK(out->common.set_parameters(&out->common, "routing=8") < 0,
+          "headphone route reports boost-clear failure");
+    fail_write_ctl = NULL;
+    CHECK(write_audio(out) == sizeof(samples), "headphone route retries clear on next write");
+    CHECK(speaker_gain.value == 0 && speaker_boost.value == 0 && playback_gain.value == 54321,
+          "recovered headphone route is free of speaker boost");
+    CHECK(out->common.standby(&out->common) == 0, "finish failure test in standby");
+    CHECK(mixer_opens == mixer_closes, "all mixer handles released after failure recovery");
+    printf("gain failures: missing/read/write/route failures are recoverable and restore state\n");
+}
+
+static void gain_saved_case(struct audio_stream_out *out)
+{
+    device_ready = 1;
+    speaker_gain.value = 1;
+    speaker_boost.value = 1;
+    mode_property = "0";
+    CHECK(write_audio(out) == sizeof(samples), "normal playback with preexisting boosted mixer state");
+    CHECK(speaker_gain.value == 1 && speaker_boost.value == 0, "normal playback overrides saved boost");
+    CHECK(out->common.set_parameters(&out->common, "routing=8") == 0, "switch saved boost to headset");
+    CHECK(write_audio(out) == sizeof(samples), "headphone playback succeeds");
+    CHECK(speaker_gain.value == 0 && speaker_boost.value == 0 && playback_gain.value == 54321,
+          "headphones clear preexisting speaker switches");
+    CHECK(out->common.standby(&out->common) == 0, "standby restores pre-playback state");
+    CHECK(speaker_gain.value == 1 && speaker_boost.value == 1 && playback_gain.value == 54321,
+          "standby restores exact original mixer snapshot");
+    printf("gain snapshot: nonzero switches restored only after playback stops\n");
+}
+
+static void wired_first_case(struct audio_stream_out *out)
+{
+    const int16_t quiet[] = {-1000, -800, -1, -4, 0, 4, 800, 1000};
+    device_ready = 1;
+    mode_property = "1";
+    speaker_gain.value = 1;
+    speaker_boost.value = 1;
+    headphone_switch.value = 0;
+    CHECK(out->common.set_parameters(&out->common, "routing=8") == 0,
+          "initial wired route is accepted before PCM opens");
+    CHECK(out->write(out, quiet, sizeof(quiet)) == sizeof(quiet),
+          "wired-first playback succeeds from a saved speaker-boosted mixer");
+    CHECK(headphone_switch.value == 1 && speaker_gain.value == 0 &&
+          speaker_boost.value == 0 && playback_gain.value == 54321,
+          "wired-first write enables headphones and clears stale speaker gains");
+    CHECK(!memcmp(last_data, quiet, sizeof(quiet)),
+          "wired-first PCM bypasses persistent speaker boost");
+    CHECK(out->common.standby(&out->common) == 0, "wired-first standby succeeds");
+    CHECK(headphone_switch.value == 0 && speaker_gain.value == 1 &&
+          speaker_boost.value == 1 && playback_gain.value == 54321,
+          "wired-first standby restores exact pre-playback mixer state");
+    CHECK(mixer_opens == mixer_closes, "wired-first snapshot releases mixer at standby");
+    printf("wired-first: stale boosted speaker state cleared during playback and restored at standby\n");
+}
+
+static void pcm_range_case(struct audio_stream_out *out)
+{
+    int16_t input[8], saved[8], actual[8];
+    device_ready = 1;
+    for (int32_t value = INT16_MIN; value <= INT16_MAX; value++) {
+        for (unsigned int i = 0; i < 8; i++) input[i] = value;
+        memcpy(saved, input, sizeof(input));
+        mode_property = "0";
+        CHECK(out->write(out, input, sizeof(input)) == sizeof(input), "full-range normal write");
+        CHECK(!memcmp(last_data, input, sizeof(input)), "normal preserves every PCM16 value exactly");
+        mode_property = "1";
+        CHECK(out->write(out, input, sizeof(input)) == sizeof(input), "full-range high write");
+        memcpy(actual, last_data, sizeof(actual));
+        CHECK(!memcmp(saved, input, sizeof(input)), "full-range processing keeps source immutable");
+        for (unsigned int i = 0; i < 8; i++) {
+            int32_t result = actual[i];
+            CHECK(value < 0 ? result <= value : result >= value,
+                  "high gain never reverses sign or attenuates a PCM16 value");
+            CHECK(value < 0 ? result >= value * 5 / 4 : result <= value * 5 / 4,
+                  "high gain never exceeds 5/4 amplitude");
+            CHECK(result == actual[0], "linked gain is identical across channels");
+        }
+    }
+    printf("PCM16 range: all 65536 input values preserve normal and stay bounded in high mode\n");
+}
+
+static void malformed_output_case(struct audio_stream_out *out)
+{
+    device_ready = 1;
+    const int16_t quiet[] = {-1000, -800, -1, -4, 0, 4, 800, 1000};
+    const char *modes[] = {"0", "1"};
+    for (unsigned int i = 0; i < 2; i++) {
+        mode_property = modes[i];
+        unsigned int before = write_calls;
+        CHECK(out->write(out, NULL, sizeof(quiet)) == -EINVAL, "NULL PCM rejected");
+        CHECK(out->write(out, quiet, 1) == -EINVAL, "odd PCM byte count rejected");
+        CHECK(out->write(out, quiet, 2) == -EINVAL, "incomplete stereo frame rejected");
+        CHECK(write_calls == before, "invalid PCM never reaches tinyalsa");
+    }
+    printf("malformed output: NULL, odd and incomplete stereo blocks rejected\n");
+}
+
 static void write_error_case(struct audio_stream_out *out)
 {
     device_ready = 1;
@@ -615,6 +820,11 @@ int main(int argc, char **argv)
     else if (strcmp(argv[1], "retry-long") == 0) long_retry_case(out);
     else if (strcmp(argv[1], "lifecycle") == 0) lifecycle_case(out);
     else if (strcmp(argv[1], "volume") == 0) volume_case(dev, out);
+    else if (strcmp(argv[1], "gain-failures") == 0) gain_failure_case(out);
+    else if (strcmp(argv[1], "gain-saved") == 0) gain_saved_case(out);
+    else if (strcmp(argv[1], "wired-first") == 0) wired_first_case(out);
+    else if (strcmp(argv[1], "pcm-range") == 0) pcm_range_case(out);
+    else if (strcmp(argv[1], "malformed-output") == 0) malformed_output_case(out);
     else if (strcmp(argv[1], "write-error") == 0) write_error_case(out);
     else if (strcmp(argv[1], "position") == 0) position_contract_case(out);
     else if (strcmp(argv[1], "output-config") == 0) output_config_case(dev);

@@ -43,6 +43,10 @@ ARCH="-mcpu=cortex-a7 -mfpu=neon-vfpv4 -mfloat-abi=softfp -mthumb"
 command -v "$CC" >/dev/null || { echo "[build_r5g][FATAL] 找不到编译器 $CC" >&2; exit 1; }
 [ -f "$SRC" ] || { echo "[build_r5g][FATAL] 源码不存在: $SRC" >&2; exit 1; }
 
+for policy in audio_policy_configuration.xml audio_policy_volumes.xml default_volume_tables.xml; do
+    [ -s "$HERE/$policy" ] || { echo "Missing policy artifact: $HERE/$policy" >&2; exit 1; }
+done
+
 # --- 1. 链接库: 缺则从只读基线抽取 (debugfs dump 是只读操作, 不碰基线) ---
 if [ ! -f "$LIBDIR/libtinyalsa.so" ]; then
     [ -f "$BASELINE" ] || { echo "[build_r5g][FATAL] 基线镜像不存在: $BASELINE (或预置 $LIBDIR)" >&2; exit 1; }
@@ -63,7 +67,7 @@ echo "[build_r5g] CC=$CC  libgcc=$LIBGCC  libdir=$LIBDIR"
 # --- 2. 编译 (头文件 = 本目录 inc/ 的 A9 SDK28 头; 含 _Static_assert ABI 护栏) ---
 "$CC" -c -fPIC -Os $ARCH \
     -fno-stack-protector -U_FORTIFY_SOURCE -D_TIME_BITS=32 \
-    -Wall -Wextra -Wno-unused-parameter \
+    -Wall -Wextra -Werror -Wno-unused-parameter \
     -I"$HERE/inc" -o "$HERE/poc_r5g.o" "$SRC"
 
 # --- 3. 链接: --no-undefined 强制所有 UND 当场对账 (缺符号 = 编译期炸, 不上板才炸) ---
@@ -84,3 +88,16 @@ echo "[build_r5g] CC=$CC  libgcc=$LIBGCC  libdir=$LIBDIR"
     "$LIBDIR/libc.so"
 
 echo "[build_r5g] 产物: $OUT ($(stat -c%s "$OUT") B, sha256 $(sha256sum "$OUT" | awk '{print $1}'))"
+
+# Archive each verified candidate immediately. Never replace an older archive.
+ARCHIVE_PARENT="${Z1_AUDIO_PRODUCTS_DIR:-$WORKSPACE/bridge_backups/products}"
+mkdir -p "$ARCHIVE_PARENT"
+ARCHIVE=$(mktemp -d "$ARCHIVE_PARENT/products_audio_loudness_$(date +%Y%m%d_%H%M%S)_XXXXXX")
+cp -p "$OUT" "$HERE/poc_r5g.o" "$SRC" "$ARCHIVE/"
+for policy in audio_policy_configuration.xml audio_policy_volumes.xml default_volume_tables.xml; do
+    test -s "$HERE/$policy"
+    cp -p "$HERE/$policy" "$ARCHIVE/"
+done
+readelf -h -A -d "$OUT" > "$ARCHIVE/hal.readelf.txt"
+(cd "$ARCHIVE" && sha256sum ./*.so ./*.o ./*.c ./*.xml > SHA256SUMS)
+echo "[build_r5g] archived: $ARCHIVE"

@@ -1,0 +1,1294 @@
+diff -ruN /tmp/z1_settings_smali_orig/com/android/settings/bluetooth/BluetoothDetailsProfilesController.smali /tmp/z1_settings_smali/com/android/settings/bluetooth/BluetoothDetailsProfilesController.smali
+--- /tmp/z1_settings_smali_orig/com/android/settings/bluetooth/BluetoothDetailsProfilesController.smali	2026-11-29 17:21:52.870003638 +0800
++++ /tmp/z1_settings_smali/com/android/settings/bluetooth/BluetoothDetailsProfilesController.smali	2026-11-29 17:41:39.629281641 +0800
+@@ -209,6 +209,8 @@
+ 
+     move-result-object v1
+ 
++    if-eqz v1, :cond_1b
++
+     .line 201
+     invoke-interface {v0, v1}, Ljava/util/List;->add(Ljava/lang/Object;)Z
+ 
+diff -ruN /tmp/z1_settings_smali_orig/com/android/settings/bluetooth/BluetoothDeviceDetailsFragment.smali /tmp/z1_settings_smali/com/android/settings/bluetooth/BluetoothDeviceDetailsFragment.smali
+--- /tmp/z1_settings_smali_orig/com/android/settings/bluetooth/BluetoothDeviceDetailsFragment.smali	2026-11-29 17:21:52.869570371 +0800
++++ /tmp/z1_settings_smali/com/android/settings/bluetooth/BluetoothDeviceDetailsFragment.smali	2026-11-29 17:42:54.215806655 +0800
+@@ -157,17 +157,25 @@
+ 
+     .line 84
+     :cond_b
++    if-eqz p1, :cond_z1_null
++
+     iget-object v0, p0, Lcom/android/settings/bluetooth/BluetoothDeviceDetailsFragment;->mManager:Lcom/android/settingslib/bluetooth/LocalBluetoothManager;
+ 
++    if-eqz v0, :cond_z1_null
++
+     .line 85
+     invoke-virtual {v0}, Lcom/android/settingslib/bluetooth/LocalBluetoothManager;->getBluetoothAdapter()Lcom/android/settingslib/bluetooth/LocalBluetoothAdapter;
+ 
+     move-result-object v0
+ 
++    if-eqz v0, :cond_z1_null
++
+     invoke-virtual {v0, p1}, Lcom/android/settingslib/bluetooth/LocalBluetoothAdapter;->getRemoteDevice(Ljava/lang/String;)Landroid/bluetooth/BluetoothDevice;
+ 
+     move-result-object p1
+ 
++    if-eqz p1, :cond_z1_null
++
+     .line 86
+     iget-object v0, p0, Lcom/android/settings/bluetooth/BluetoothDeviceDetailsFragment;->mManager:Lcom/android/settingslib/bluetooth/LocalBluetoothManager;
+ 
+@@ -175,11 +183,18 @@
+ 
+     move-result-object v0
+ 
++    if-eqz v0, :cond_z1_null
++
+     invoke-virtual {v0, p1}, Lcom/android/settingslib/bluetooth/CachedBluetoothDeviceManager;->findDevice(Landroid/bluetooth/BluetoothDevice;)Lcom/android/settingslib/bluetooth/CachedBluetoothDevice;
+ 
+     move-result-object p1
+ 
+     return-object p1
++
++    :cond_z1_null
++    const/4 p1, 0x0
++
++    return-object p1
+ .end method
+ 
+ .method getLocalBluetoothManager(Landroid/content/Context;)Lcom/android/settingslib/bluetooth/LocalBluetoothManager;
+@@ -243,12 +258,20 @@
+ 
+     move-result-object v0
+ 
++    if-eqz v0, :cond_z1_no_args
++
+     const-string v1, "device_address"
+ 
+     invoke-virtual {v0, v1}, Landroid/os/Bundle;->getString(Ljava/lang/String;)Ljava/lang/String;
+ 
+     move-result-object v0
+ 
++    goto :goto_z1_set_addr
++
++    :cond_z1_no_args
++    const/4 v0, 0x0
++
++    :goto_z1_set_addr
+     iput-object v0, p0, Lcom/android/settings/bluetooth/BluetoothDeviceDetailsFragment;->mDeviceAddress:Ljava/lang/String;
+ 
+     .line 100
+@@ -320,6 +343,13 @@
+     .line 131
+     iget-object p1, p0, Lcom/android/settings/bluetooth/BluetoothDeviceDetailsFragment;->mCachedDevice:Lcom/android/settingslib/bluetooth/CachedBluetoothDevice;
+ 
++    if-nez p1, :cond_z1_has_cached
++
++    const/4 p1, 0x1
++
++    return p1
++
++    :cond_z1_has_cached
+     invoke-static {p1}, Lcom/android/settings/bluetooth/RemoteDeviceNameDialogFragment;->newInstance(Lcom/android/settingslib/bluetooth/CachedBluetoothDevice;)Lcom/android/settings/bluetooth/RemoteDeviceNameDialogFragment;
+ 
+     move-result-object p1
+diff -ruN /tmp/z1_settings_smali_orig/com/android/settings/bluetooth/BluetoothDeviceUpdater.smali /tmp/z1_settings_smali/com/android/settings/bluetooth/BluetoothDeviceUpdater.smali
+--- /tmp/z1_settings_smali_orig/com/android/settings/bluetooth/BluetoothDeviceUpdater.smali	2026-11-29 17:21:52.869166509 +0800
++++ /tmp/z1_settings_smali/com/android/settings/bluetooth/BluetoothDeviceUpdater.smali	2026-11-29 17:42:08.479898605 +0800
+@@ -168,6 +168,11 @@
+     .line 107
+     iget-object v0, p0, Lcom/android/settings/bluetooth/BluetoothDeviceUpdater;->mLocalManager:Lcom/android/settingslib/bluetooth/LocalBluetoothManager;
+ 
++    if-nez v0, :cond_z1_mgr
++
++    return-void
++
++    :cond_z1_mgr
+     .line 108
+     invoke-virtual {v0}, Lcom/android/settingslib/bluetooth/LocalBluetoothManager;->getCachedDeviceManager()Lcom/android/settingslib/bluetooth/CachedBluetoothDeviceManager;
+ 
+@@ -437,6 +442,11 @@
+     .line 88
+     iget-object v0, p0, Lcom/android/settings/bluetooth/BluetoothDeviceUpdater;->mLocalManager:Lcom/android/settingslib/bluetooth/LocalBluetoothManager;
+ 
++    if-nez v0, :cond_z1_reg
++
++    return-void
++
++    :cond_z1_reg
+     iget-object v1, p0, Lcom/android/settings/bluetooth/BluetoothDeviceUpdater;->mFragment:Lcom/android/settings/dashboard/DashboardFragment;
+ 
+     invoke-virtual {v1}, Lcom/android/settings/dashboard/DashboardFragment;->getContext()Landroid/content/Context;
+@@ -526,6 +536,11 @@
+     .line 98
+     iget-object v0, p0, Lcom/android/settings/bluetooth/BluetoothDeviceUpdater;->mLocalManager:Lcom/android/settingslib/bluetooth/LocalBluetoothManager;
+ 
++    if-nez v0, :cond_z1_unreg
++
++    return-void
++
++    :cond_z1_unreg
+     const/4 v1, 0x0
+ 
+     invoke-virtual {v0, v1}, Lcom/android/settingslib/bluetooth/LocalBluetoothManager;->setForegroundActivity(Landroid/content/Context;)V
+diff -ruN /tmp/z1_settings_smali_orig/com/android/settings/bluetooth/BluetoothFilesPreferenceController.smali /tmp/z1_settings_smali/com/android/settings/bluetooth/BluetoothFilesPreferenceController.smali
+--- /tmp/z1_settings_smali_orig/com/android/settings/bluetooth/BluetoothFilesPreferenceController.smali	2026-11-29 17:21:52.868689591 +0800
++++ /tmp/z1_settings_smali/com/android/settings/bluetooth/BluetoothFilesPreferenceController.smali	2026-11-29 17:39:57.783797063 +0800
+@@ -145,11 +145,34 @@
+     .line 76
+     iget-object v0, p0, Lcom/android/settings/bluetooth/BluetoothFilesPreferenceController;->mContext:Landroid/content/Context;
+ 
++    invoke-virtual {v0}, Landroid/content/Context;->getPackageManager()Landroid/content/pm/PackageManager;
++
++    move-result-object v2
++
++    invoke-virtual {p1, v2}, Landroid/content/Intent;->resolveActivity(Landroid/content/pm/PackageManager;)Landroid/content/ComponentName;
++
++    move-result-object v2
++
++    if-nez v2, :cond_z1_have_opphist
++
++    const/4 v0, 0x0
++
++    return v0
++
++    :cond_z1_have_opphist
++    :try_start_z1_opp
+     invoke-virtual {v0, p1}, Landroid/content/Context;->startActivity(Landroid/content/Intent;)V
++    :try_end_z1_opp
++    .catch Landroid/content/ActivityNotFoundException; {:try_start_z1_opp .. :try_end_z1_opp} :catch_z1_no_opphist
+ 
+     .line 77
+     return v1
+ 
++    :catch_z1_no_opphist
++    const/4 v0, 0x0
++
++    return v0
++
+     .line 80
+     :cond_35
+     return v0
+diff -ruN /tmp/z1_settings_smali_orig/com/android/settings/bluetooth/BluetoothPairingController.smali /tmp/z1_settings_smali/com/android/settings/bluetooth/BluetoothPairingController.smali
+--- /tmp/z1_settings_smali_orig/com/android/settings/bluetooth/BluetoothPairingController.smali	2026-11-29 17:21:52.869835335 +0800
++++ /tmp/z1_settings_smali/com/android/settings/bluetooth/BluetoothPairingController.smali	2026-11-29 17:39:27.616547500 +0800
+@@ -356,6 +356,8 @@
+ 
+     move-result-object v0
+ 
++    if-eqz v0, :cond_1c
++
+     invoke-virtual {v0}, Landroid/bluetooth/BluetoothClass;->getDeviceClass()I
+ 
+     move-result v0
+@@ -927,14 +929,16 @@
+ 
+     move-result-object v0
+ 
++    const/4 v3, 0x0
++
++    if-eqz v0, :cond_25
++
+     invoke-virtual {v0}, Landroid/bluetooth/BluetoothClass;->getDeviceClass()I
+ 
+     move-result v0
+ 
+     const/16 v2, 0x408
+ 
+-    const/4 v3, 0x0
+-
+     if-ne v0, v2, :cond_25
+ 
+     .line 196
+diff -ruN /tmp/z1_settings_smali_orig/com/android/settings/bluetooth/DeviceProfilesSettings.smali /tmp/z1_settings_smali/com/android/settings/bluetooth/DeviceProfilesSettings.smali
+--- /tmp/z1_settings_smali_orig/com/android/settings/bluetooth/DeviceProfilesSettings.smali	2026-11-29 17:21:52.872715801 +0800
++++ /tmp/z1_settings_smali/com/android/settings/bluetooth/DeviceProfilesSettings.smali	2026-11-29 17:43:35.870564440 +0800
+@@ -1218,6 +1218,11 @@
+     .line 85
+     iget-object p1, p0, Lcom/android/settings/bluetooth/DeviceProfilesSettings;->mManager:Lcom/android/settingslib/bluetooth/LocalBluetoothManager;
+ 
++    if-nez p1, :cond_z1_has_mgr
++
++    return-void
++
++    :cond_z1_has_mgr
+     invoke-virtual {p1}, Lcom/android/settingslib/bluetooth/LocalBluetoothManager;->getCachedDeviceManager()Lcom/android/settingslib/bluetooth/CachedBluetoothDeviceManager;
+ 
+     move-result-object p1
+@@ -1227,12 +1232,22 @@
+ 
+     move-result-object v0
+ 
++    if-nez v0, :cond_z1_has_args
++
++    return-void
++
++    :cond_z1_has_args
+     const-string v1, "device_address"
+ 
+     invoke-virtual {v0, v1}, Landroid/os/Bundle;->getString(Ljava/lang/String;)Ljava/lang/String;
+ 
+     move-result-object v0
+ 
++    if-nez v0, :cond_z1_has_addr
++
++    return-void
++
++    :cond_z1_has_addr
+     .line 88
+     iget-object v1, p0, Lcom/android/settings/bluetooth/DeviceProfilesSettings;->mManager:Lcom/android/settingslib/bluetooth/LocalBluetoothManager;
+ 
+@@ -1240,10 +1255,21 @@
+ 
+     move-result-object v1
+ 
++    if-nez v1, :cond_z1_has_adp
++
++    return-void
++
++    :cond_z1_has_adp
+     invoke-virtual {v1, v0}, Lcom/android/settingslib/bluetooth/LocalBluetoothAdapter;->getRemoteDevice(Ljava/lang/String;)Landroid/bluetooth/BluetoothDevice;
+ 
+     move-result-object v0
+ 
++    if-nez v0, :cond_z1_has_btdev
++
++    return-void
++
++    :cond_z1_has_btdev
++
+     .line 90
+     invoke-virtual {p1, v0}, Lcom/android/settingslib/bluetooth/CachedBluetoothDeviceManager;->findDevice(Landroid/bluetooth/BluetoothDevice;)Lcom/android/settingslib/bluetooth/CachedBluetoothDevice;
+ 
+@@ -1353,10 +1379,19 @@
+     .line 105
+     iget-object v0, p0, Lcom/android/settings/bluetooth/DeviceProfilesSettings;->mCachedDevice:Lcom/android/settingslib/bluetooth/CachedBluetoothDevice;
+ 
++    if-eqz v0, :cond_z1_no_cd_name
++
+     invoke-virtual {v0}, Lcom/android/settingslib/bluetooth/CachedBluetoothDevice;->getName()Ljava/lang/String;
+ 
+     move-result-object v0
+ 
++    goto :goto_z1_set_cd_name
++
++    :cond_z1_no_cd_name
++    const-string v0, ""
++
++    :goto_z1_set_cd_name
++
+     sget-object v1, Landroid/widget/TextView$BufferType;->EDITABLE:Landroid/widget/TextView$BufferType;
+ 
+     invoke-virtual {p1, v0, v1}, Landroid/widget/EditText;->setText(Ljava/lang/CharSequence;Landroid/widget/TextView$BufferType;)V
+@@ -1474,10 +1509,13 @@
+     :cond_c
+     iget-object v0, p0, Lcom/android/settings/bluetooth/DeviceProfilesSettings;->mManager:Lcom/android/settingslib/bluetooth/LocalBluetoothManager;
+ 
++    if-eqz v0, :cond_z1_pause_no_mgr
++
+     const/4 v1, 0x0
+ 
+     invoke-virtual {v0, v1}, Lcom/android/settingslib/bluetooth/LocalBluetoothManager;->setForegroundActivity(Landroid/content/Context;)V
+ 
++    :cond_z1_pause_no_mgr
+     .line 169
+     return-void
+ .end method
+@@ -1491,12 +1529,16 @@
+     .line 148
+     iget-object v0, p0, Lcom/android/settings/bluetooth/DeviceProfilesSettings;->mManager:Lcom/android/settingslib/bluetooth/LocalBluetoothManager;
+ 
++    if-eqz v0, :cond_z1_res_no_mgr
++
+     invoke-virtual {p0}, Lcom/android/settings/bluetooth/DeviceProfilesSettings;->getActivity()Landroid/app/Activity;
+ 
+     move-result-object v1
+ 
+     invoke-virtual {v0, v1}, Lcom/android/settingslib/bluetooth/LocalBluetoothManager;->setForegroundActivity(Landroid/content/Context;)V
+ 
++    :cond_z1_res_no_mgr
++
+     .line 149
+     iget-object v0, p0, Lcom/android/settings/bluetooth/DeviceProfilesSettings;->mCachedDevice:Lcom/android/settingslib/bluetooth/CachedBluetoothDevice;
+ 
+diff -ruN /tmp/z1_settings_smali_orig/com/android/settings/bluetooth/ForgetDeviceDialogFragment.smali /tmp/z1_settings_smali/com/android/settings/bluetooth/ForgetDeviceDialogFragment.smali
+--- /tmp/z1_settings_smali_orig/com/android/settings/bluetooth/ForgetDeviceDialogFragment.smali	2026-11-29 17:21:52.871103658 +0800
++++ /tmp/z1_settings_smali/com/android/settings/bluetooth/ForgetDeviceDialogFragment.smali	2026-11-29 17:42:47.403676605 +0800
+@@ -23,8 +23,11 @@
+     .line 66
+     iget-object p1, p0, Lcom/android/settings/bluetooth/ForgetDeviceDialogFragment;->mDevice:Lcom/android/settingslib/bluetooth/CachedBluetoothDevice;
+ 
++    if-eqz p1, :cond_z1_unpair_done
++
+     invoke-virtual {p1}, Lcom/android/settingslib/bluetooth/CachedBluetoothDevice;->unpair()V
+ 
++    :cond_z1_unpair_done
+     .line 67
+     invoke-virtual {p0}, Lcom/android/settings/bluetooth/ForgetDeviceDialogFragment;->getActivity()Landroid/app/Activity;
+ 
+@@ -80,36 +83,53 @@
+ 
+     move-result-object v0
+ 
++    if-eqz v0, :cond_z1_dev_null
++
+     const-string v1, "device_address"
+ 
+     invoke-virtual {v0, v1}, Landroid/os/Bundle;->getString(Ljava/lang/String;)Ljava/lang/String;
+ 
+     move-result-object v0
+ 
++    if-eqz v0, :cond_z1_dev_null
++
+     .line 53
+     invoke-static {p1}, Lcom/android/settings/bluetooth/Utils;->getLocalBtManager(Landroid/content/Context;)Lcom/android/settingslib/bluetooth/LocalBluetoothManager;
+ 
+     move-result-object p1
+ 
++    if-eqz p1, :cond_z1_dev_null
++
+     .line 54
+     invoke-virtual {p1}, Lcom/android/settingslib/bluetooth/LocalBluetoothManager;->getBluetoothAdapter()Lcom/android/settingslib/bluetooth/LocalBluetoothAdapter;
+ 
+     move-result-object v1
+ 
++    if-eqz v1, :cond_z1_dev_null
++
+     invoke-virtual {v1, v0}, Lcom/android/settingslib/bluetooth/LocalBluetoothAdapter;->getRemoteDevice(Ljava/lang/String;)Landroid/bluetooth/BluetoothDevice;
+ 
+     move-result-object v0
+ 
++    if-eqz v0, :cond_z1_dev_null
++
+     .line 55
+     invoke-virtual {p1}, Lcom/android/settingslib/bluetooth/LocalBluetoothManager;->getCachedDeviceManager()Lcom/android/settingslib/bluetooth/CachedBluetoothDeviceManager;
+ 
+     move-result-object p1
+ 
++    if-eqz p1, :cond_z1_dev_null
++
+     invoke-virtual {p1, v0}, Lcom/android/settingslib/bluetooth/CachedBluetoothDeviceManager;->findDevice(Landroid/bluetooth/BluetoothDevice;)Lcom/android/settingslib/bluetooth/CachedBluetoothDevice;
+ 
+     move-result-object p1
+ 
+     return-object p1
++
++    :cond_z1_dev_null
++    const/4 p1, 0x0
++
++    return-object p1
+ .end method
+ 
+ .method public getMetricsCategory()I
+@@ -179,11 +199,20 @@
+ 
+     iget-object v2, p0, Lcom/android/settings/bluetooth/ForgetDeviceDialogFragment;->mDevice:Lcom/android/settingslib/bluetooth/CachedBluetoothDevice;
+ 
++    if-eqz v2, :cond_z1_no_name
++
+     .line 81
+     invoke-virtual {v2}, Lcom/android/settingslib/bluetooth/CachedBluetoothDevice;->getName()Ljava/lang/String;
+ 
+     move-result-object v2
+ 
++    goto :goto_z1_got_name
++
++    :cond_z1_no_name
++    const-string v2, ""
++
++    :goto_z1_got_name
++
+     const/4 v3, 0x0
+ 
+     aput-object v2, v1, v3
+diff -ruN /tmp/z1_settings_smali_orig/com/android/settings/bluetooth/LocalDeviceNameDialogFragment.smali /tmp/z1_settings_smali/com/android/settings/bluetooth/LocalDeviceNameDialogFragment.smali
+--- /tmp/z1_settings_smali_orig/com/android/settings/bluetooth/LocalDeviceNameDialogFragment.smali	2026-11-29 17:21:52.872715801 +0800
++++ /tmp/z1_settings_smali/com/android/settings/bluetooth/LocalDeviceNameDialogFragment.smali	2026-11-29 17:42:12.102973606 +0800
+@@ -122,11 +122,19 @@
+ 
+     move-result-object p1
+ 
++    if-eqz p1, :cond_z1_no_mgr
++
+     .line 57
+     invoke-virtual {p1}, Lcom/android/settingslib/bluetooth/LocalBluetoothManager;->getBluetoothAdapter()Lcom/android/settingslib/bluetooth/LocalBluetoothAdapter;
+ 
+     move-result-object p1
+ 
++    goto :goto_z1_set
++
++    :cond_z1_no_mgr
++    const/4 p1, 0x0
++
++    :goto_z1_set
+     iput-object p1, p0, Lcom/android/settings/bluetooth/LocalDeviceNameDialogFragment;->mLocalAdapter:Lcom/android/settingslib/bluetooth/LocalBluetoothAdapter;
+ 
+     .line 58
+diff -ruN /tmp/z1_settings_smali_orig/com/android/settings/bluetooth/RemoteDeviceNameDialogFragment.smali /tmp/z1_settings_smali/com/android/settings/bluetooth/RemoteDeviceNameDialogFragment.smali
+--- /tmp/z1_settings_smali_orig/com/android/settings/bluetooth/RemoteDeviceNameDialogFragment.smali	2026-11-29 17:21:52.871256142 +0800
++++ /tmp/z1_settings_smali/com/android/settings/bluetooth/RemoteDeviceNameDialogFragment.smali	2026-11-29 17:42:49.027707776 +0800
+@@ -82,36 +82,53 @@
+ 
+     move-result-object v0
+ 
++    if-eqz v0, :cond_z1_dev_null
++
+     const-string v1, "cached_device"
+ 
+     invoke-virtual {v0, v1}, Landroid/os/Bundle;->getString(Ljava/lang/String;)Ljava/lang/String;
+ 
+     move-result-object v0
+ 
++    if-eqz v0, :cond_z1_dev_null
++
+     .line 47
+     invoke-static {p1}, Lcom/android/settings/bluetooth/Utils;->getLocalBtManager(Landroid/content/Context;)Lcom/android/settingslib/bluetooth/LocalBluetoothManager;
+ 
+     move-result-object p1
+ 
++    if-eqz p1, :cond_z1_dev_null
++
+     .line 48
+     invoke-virtual {p1}, Lcom/android/settingslib/bluetooth/LocalBluetoothManager;->getBluetoothAdapter()Lcom/android/settingslib/bluetooth/LocalBluetoothAdapter;
+ 
+     move-result-object v1
+ 
++    if-eqz v1, :cond_z1_dev_null
++
+     invoke-virtual {v1, v0}, Lcom/android/settingslib/bluetooth/LocalBluetoothAdapter;->getRemoteDevice(Ljava/lang/String;)Landroid/bluetooth/BluetoothDevice;
+ 
+     move-result-object v0
+ 
++    if-eqz v0, :cond_z1_dev_null
++
+     .line 49
+     invoke-virtual {p1}, Lcom/android/settingslib/bluetooth/LocalBluetoothManager;->getCachedDeviceManager()Lcom/android/settingslib/bluetooth/CachedBluetoothDeviceManager;
+ 
+     move-result-object p1
+ 
++    if-eqz p1, :cond_z1_dev_null
++
+     invoke-virtual {p1, v0}, Lcom/android/settingslib/bluetooth/CachedBluetoothDeviceManager;->findDevice(Landroid/bluetooth/BluetoothDevice;)Lcom/android/settingslib/bluetooth/CachedBluetoothDevice;
+ 
+     move-result-object p1
+ 
+     return-object p1
++
++    :cond_z1_dev_null
++    const/4 p1, 0x0
++
++    return-object p1
+ .end method
+ 
+ .method protected getDeviceName()Ljava/lang/String;
+diff -ruN /tmp/z1_settings_smali_orig/com/android/settings/connecteddevice/AvailableMediaDeviceGroupController.smali /tmp/z1_settings_smali/com/android/settings/connecteddevice/AvailableMediaDeviceGroupController.smali
+--- /tmp/z1_settings_smali_orig/com/android/settings/connecteddevice/AvailableMediaDeviceGroupController.smali	2026-11-29 17:21:52.873576134 +0800
++++ /tmp/z1_settings_smali/com/android/settings/connecteddevice/AvailableMediaDeviceGroupController.smali	2026-11-29 17:42:10.277935893 +0800
+@@ -334,12 +334,17 @@
+     .line 62
+     iget-object v0, p0, Lcom/android/settings/connecteddevice/AvailableMediaDeviceGroupController;->mLocalBluetoothManager:Lcom/android/settingslib/bluetooth/LocalBluetoothManager;
+ 
++    if-eqz v0, :cond_z1_reg_done
++
+     invoke-virtual {v0}, Lcom/android/settingslib/bluetooth/LocalBluetoothManager;->getEventManager()Lcom/android/settingslib/bluetooth/BluetoothEventManager;
+ 
+     move-result-object v0
+ 
++    if-eqz v0, :cond_z1_reg_done
++
+     invoke-virtual {v0, p0}, Lcom/android/settingslib/bluetooth/BluetoothEventManager;->registerCallback(Lcom/android/settingslib/bluetooth/BluetoothCallback;)V
+ 
++    :cond_z1_reg_done
+     .line 63
+     return-void
+ .end method
+@@ -355,12 +360,18 @@
+     .line 68
+     iget-object v0, p0, Lcom/android/settings/connecteddevice/AvailableMediaDeviceGroupController;->mLocalBluetoothManager:Lcom/android/settingslib/bluetooth/LocalBluetoothManager;
+ 
++    if-eqz v0, :cond_z1_unreg_done
++
+     invoke-virtual {v0}, Lcom/android/settingslib/bluetooth/LocalBluetoothManager;->getEventManager()Lcom/android/settingslib/bluetooth/BluetoothEventManager;
+ 
+     move-result-object v0
+ 
++    if-eqz v0, :cond_z1_unreg_done
++
+     invoke-virtual {v0, p0}, Lcom/android/settingslib/bluetooth/BluetoothEventManager;->unregisterCallback(Lcom/android/settingslib/bluetooth/BluetoothCallback;)V
+ 
++    :cond_z1_unreg_done
++
+     .line 69
+     return-void
+ .end method
+diff -ruN /tmp/z1_settings_smali_orig/com/android/settings/notification/SoundSettings.smali /tmp/z1_settings_smali/com/android/settings/notification/SoundSettings.smali
+--- /tmp/z1_settings_smali_orig/com/android/settings/notification/SoundSettings.smali	2026-11-29 17:21:53.035819373 +0800
++++ /tmp/z1_settings_smali/com/android/settings/notification/SoundSettings.smali	2026-11-29 17:43:15.424200366 +0800
+@@ -888,10 +888,21 @@
+ 
+     move-result-object v2
+ 
++    if-nez v2, :cond_z1_has_screen
++
++    return-void
++
++    :cond_z1_has_screen
+     invoke-virtual {v2}, Landroid/support/v7/preference/PreferenceScreen;->getContext()Landroid/content/Context;
+ 
+     move-result-object v3
+ 
++    if-nez v3, :cond_z1_has_ctx
++
++    return-void
++
++    :cond_z1_has_ctx
++
+     new-instance v1, Lcom/android/settings/notification/Z1SpeakerVolumePreference;
+ 
+     invoke-direct {v1, v3}, Lcom/android/settings/notification/Z1SpeakerVolumePreference;-><init>(Landroid/content/Context;)V
+diff -ruN /tmp/z1_settings_smali_orig/com/android/settings/notification/Z1SpeakerVolumePreference.smali /tmp/z1_settings_smali/com/android/settings/notification/Z1SpeakerVolumePreference.smali
+--- /tmp/z1_settings_smali_orig/com/android/settings/notification/Z1SpeakerVolumePreference.smali	2026-11-29 17:21:53.039289708 +0800
++++ /tmp/z1_settings_smali/com/android/settings/notification/Z1SpeakerVolumePreference.smali	2026-11-29 17:43:46.083740786 +0800
+@@ -20,8 +20,32 @@
+ 
+     invoke-virtual {p0, v0}, Landroid/support/v7/preference/Preference;->setTitle(Ljava/lang/CharSequence;)V
+ 
+-    const-string v0, "\u63d0\u9ad8\u5185\u7f6e\u626c\u58f0\u5668\u97f3\u91cf"
++    const/4 v0, 0x0
++
++    const-string v1, "persist.sys.z1.spk_high"
++
++    invoke-static {v1, v0}, Landroid/os/SystemProperties;->getBoolean(Ljava/lang/String;Z)Z
++
++    move-result v0
++
++    invoke-direct {p0, v0}, Lcom/android/settings/notification/Z1SpeakerVolumePreference;->updateSummary(Z)V
++
++    return-void
++.end method
++
++.method private updateSummary(Z)V
++    .registers 3
++
++    if-eqz p1, :cond_z1_norm_sum
++
++    const-string v0, "\u9ad8\u97f3\u91cf\u589e\u5f3a\u5df2\u5f00\u542f\uff08\u5916\u653e\u54cd\u5ea6\u9ad8\u4e8e\u539f\u5382\uff0c\u8bf7\u6ce8\u610f\u4fdd\u62a4\u542c\u529b\uff09"
++
++    goto :goto_z1_set_sum
+ 
++    :cond_z1_norm_sum
++    const-string v0, "\u6807\u51c6\u539f\u5382\u5916\u653e\u97f3\u91cf\uff08\u5df2\u5bf9\u9f50\u539f\u5382\u54cd\u5ea6\uff09\uff1b\u5f00\u542f\u53ef\u8fdb\u4e00\u6b65\u589e\u5f3a\u97f3\u91cf"
++
++    :goto_z1_set_sum
+     invoke-virtual {p0, v0}, Landroid/support/v7/preference/Preference;->setSummary(Ljava/lang/CharSequence;)V
+ 
+     return-void
+@@ -29,6 +53,16 @@
+ 
+ 
+ # virtual methods
++.method public setChecked(Z)V
++    .registers 2
++
++    invoke-super {p0, p1}, Landroid/support/v14/preference/SwitchPreference;->setChecked(Z)V
++
++    invoke-direct {p0, p1}, Lcom/android/settings/notification/Z1SpeakerVolumePreference;->updateSummary(Z)V
++
++    return-void
++.end method
++
+ .method public callChangeListener(Ljava/lang/Object;)Z
+     .registers 8
+ 
+@@ -92,6 +126,16 @@
+     :try_end_35
+     .catch Ljava/lang/RuntimeException; {:try_start_28 .. :try_end_35} :catch_37
+ 
++    move-object v0, p1
++
++    check-cast v0, Ljava/lang/Boolean;
++
++    invoke-virtual {v0}, Ljava/lang/Boolean;->booleanValue()Z
++
++    move-result v0
++
++    invoke-direct {p0, v0}, Lcom/android/settings/notification/Z1SpeakerVolumePreference;->updateSummary(Z)V
++
+     const/4 v0, 0x1
+ 
+     return v0
+@@ -109,6 +153,8 @@
+ 
+     move-result v0
+ 
++    invoke-direct {p0, v0}, Lcom/android/settings/notification/Z1SpeakerVolumePreference;->updateSummary(Z)V
++
+     if-eqz v0, :cond_45
+ 
+     const-string v3, "z1_speaker_high_volume=1"
+diff -ruN /tmp/z1_settings_smali_orig/com/android/settings/print/PrintJobSettingsFragment.smali /tmp/z1_settings_smali/com/android/settings/print/PrintJobSettingsFragment.smali
+--- /tmp/z1_settings_smali_orig/com/android/settings/print/PrintJobSettingsFragment.smali	2026-11-29 17:21:53.125391212 +0800
++++ /tmp/z1_settings_smali/com/android/settings/print/PrintJobSettingsFragment.smali	2026-11-29 17:40:56.502290641 +0800
+@@ -66,13 +66,22 @@
+     .line 184
+     iget-object v0, p0, Lcom/android/settings/print/PrintJobSettingsFragment;->mPrintManager:Landroid/print/PrintManager;
+ 
++    if-eqz v0, :cond_z1_null
++
+     iget-object v1, p0, Lcom/android/settings/print/PrintJobSettingsFragment;->mPrintJobId:Landroid/print/PrintJobId;
+ 
++    if-eqz v1, :cond_z1_null
++
+     invoke-virtual {v0, v1}, Landroid/print/PrintManager;->getPrintJob(Landroid/print/PrintJobId;)Landroid/print/PrintJob;
+ 
+     move-result-object v0
+ 
+     return-object v0
++
++    :cond_z1_null
++    const/4 v0, 0x0
++
++    return-object v0
+ .end method
+ 
+ .method private processArguments()V
+@@ -85,10 +94,18 @@
+ 
+     const-string v1, "EXTRA_PRINT_JOB_ID"
+ 
++    if-eqz v0, :cond_z1_try_intent
++
+     invoke-virtual {v0, v1}, Landroid/os/Bundle;->getString(Ljava/lang/String;)Ljava/lang/String;
+ 
+     move-result-object v0
+ 
++    goto :goto_z1_got_arg
++
++    :cond_z1_try_intent
++    const/4 v0, 0x0
++
++    :goto_z1_got_arg
+     .line 169
+     if-nez v0, :cond_23
+ 
+@@ -97,12 +114,21 @@
+ 
+     move-result-object v0
+ 
++    if-eqz v0, :cond_z1_no_intent
++
+     const-string v1, "EXTRA_PRINT_JOB_ID"
+ 
+     invoke-virtual {v0, v1}, Landroid/content/Intent;->getStringExtra(Ljava/lang/String;)Ljava/lang/String;
+ 
+     move-result-object v0
+ 
++    goto :goto_z1_check_id
++
++    :cond_z1_no_intent
++    const/4 v0, 0x0
++
++    :goto_z1_check_id
++
+     .line 172
+     if-nez v0, :cond_23
+ 
+@@ -706,6 +732,8 @@
+ 
+     check-cast p2, Landroid/print/PrintManager;
+ 
++    if-eqz p2, :cond_z1_pm_null
++
+     .line 90
+     invoke-virtual {p0}, Lcom/android/settings/print/PrintJobSettingsFragment;->getActivity()Landroid/app/Activity;
+ 
+@@ -720,6 +748,7 @@
+ 
+     move-result-object p2
+ 
++    :cond_z1_pm_null
+     iput-object p2, p0, Lcom/android/settings/print/PrintJobSettingsFragment;->mPrintManager:Landroid/print/PrintManager;
+ 
+     .line 92
+@@ -731,10 +760,14 @@
+ 
+     move-result-object p2
+ 
++    if-eqz p2, :cond_z1_no_ab
++
+     const p3, 0x7f120abe
+ 
+     invoke-virtual {p2, p3}, Landroid/app/ActionBar;->setTitle(I)V
+ 
++    :cond_z1_no_ab
++
+     .line 94
+     invoke-direct {p0}, Lcom/android/settings/print/PrintJobSettingsFragment;->processArguments()V
+ 
+diff -ruN /tmp/z1_settings_smali_orig/com/android/settings/print/PrintServiceSettingsFragment.smali /tmp/z1_settings_smali/com/android/settings/print/PrintServiceSettingsFragment.smali
+--- /tmp/z1_settings_smali_orig/com/android/settings/print/PrintServiceSettingsFragment.smali	2026-11-29 17:21:53.136391082 +0800
++++ /tmp/z1_settings_smali/com/android/settings/print/PrintServiceSettingsFragment.smali	2026-11-29 17:41:00.226379613 +0800
+@@ -264,11 +264,17 @@
+ 
+     check-cast p1, Landroid/print/PrintManager;
+ 
++    if-eqz p1, :cond_z1_pm_null
++
+     iget-object v0, p0, Lcom/android/settings/print/PrintServiceSettingsFragment;->mComponentName:Landroid/content/ComponentName;
+ 
++    if-eqz v0, :cond_z1_pm_null
++
+     .line 189
+     invoke-virtual {p1, v0, p2}, Landroid/print/PrintManager;->setPrintServiceEnabled(Landroid/content/ComponentName;Z)V
+ 
++    :cond_z1_pm_null
++
+     .line 190
+     return-void
+ .end method
+@@ -545,6 +551,13 @@
+ 
+     move-result-object v0
+ 
++    if-nez v0, :cond_z1_has_args
++
++    invoke-virtual {p0}, Lcom/android/settings/print/PrintServiceSettingsFragment;->finish()V
++
++    return-void
++
++    :cond_z1_has_args
+     .line 303
+     const-string v1, "EXTRA_SERVICE_COMPONENT_NAME"
+ 
+@@ -553,6 +566,13 @@
+ 
+     move-result-object v1
+ 
++    if-nez v1, :cond_z1_has_cmp
++
++    invoke-virtual {p0}, Lcom/android/settings/print/PrintServiceSettingsFragment;->finish()V
++
++    return-void
++
++    :cond_z1_has_cmp
+     .line 303
+     invoke-static {v1}, Landroid/content/ComponentName;->unflattenFromString(Ljava/lang/String;)Landroid/content/ComponentName;
+ 
+@@ -563,6 +583,13 @@
+     .line 307
+     iget-object v1, p0, Lcom/android/settings/print/PrintServiceSettingsFragment;->mComponentName:Landroid/content/ComponentName;
+ 
++    if-nez v1, :cond_z1_has_cn
++
++    invoke-virtual {p0}, Lcom/android/settings/print/PrintServiceSettingsFragment;->finish()V
++
++    return-void
++
++    :cond_z1_has_cn
+     invoke-virtual {v1}, Landroid/content/ComponentName;->flattenToString()Ljava/lang/String;
+ 
+     move-result-object v1
+@@ -710,9 +737,6 @@
+     .end annotation
+ 
+     .line 319
+-    new-instance p1, Landroid/print/PrintServicesLoader;
+-
+-    .line 320
+     invoke-virtual {p0}, Lcom/android/settings/print/PrintServiceSettingsFragment;->getContext()Landroid/content/Context;
+ 
+     move-result-object p2
+@@ -725,6 +749,15 @@
+ 
+     check-cast p2, Landroid/print/PrintManager;
+ 
++    if-nez p2, :cond_z1_has_pm_ldr
++
++    const/4 p1, 0x0
++
++    return-object p1
++
++    :cond_z1_has_pm_ldr
++    new-instance p1, Landroid/print/PrintServicesLoader;
++
+     invoke-virtual {p0}, Lcom/android/settings/print/PrintServiceSettingsFragment;->getContext()Landroid/content/Context;
+ 
+     move-result-object v0
+diff -ruN /tmp/z1_settings_smali_orig/com/android/settings/print/PrintSettingsFragment$PrintJobsLoader.smali /tmp/z1_settings_smali/com/android/settings/print/PrintSettingsFragment$PrintJobsLoader.smali
+--- /tmp/z1_settings_smali_orig/com/android/settings/print/PrintSettingsFragment$PrintJobsLoader.smali	2026-11-29 17:21:53.127447043 +0800
++++ /tmp/z1_settings_smali/com/android/settings/print/PrintSettingsFragment$PrintJobsLoader.smali	2026-11-29 17:42:42.285577725 +0800
+@@ -62,6 +62,8 @@
+ 
+     check-cast v0, Landroid/print/PrintManager;
+ 
++    if-eqz v0, :cond_z1_pm_null
++
+     .line 412
+     invoke-virtual {p1}, Landroid/content/Context;->getUserId()I
+ 
+@@ -72,6 +74,12 @@
+ 
+     move-result-object p1
+ 
++    goto :goto_z1_pm_set
++
++    :cond_z1_pm_null
++    const/4 p1, 0x0
++
++    :goto_z1_pm_set
+     iput-object p1, p0, Lcom/android/settings/print/PrintSettingsFragment$PrintJobsLoader;->mPrintManager:Landroid/print/PrintManager;
+ 
+     .line 413
+@@ -154,18 +162,28 @@
+     .line 477
+     iget-object v0, p0, Lcom/android/settings/print/PrintSettingsFragment$PrintJobsLoader;->mPrintManager:Landroid/print/PrintManager;
+ 
++    const/4 v2, 0x0
++
++    if-nez v0, :cond_z1_has_pm
++
++    return-object v2
++
++    :cond_z1_has_pm
+     invoke-virtual {v0}, Landroid/print/PrintManager;->getPrintJobs()Ljava/util/List;
+ 
+     move-result-object v0
+ 
++    if-nez v0, :cond_z1_has_jobs
++
++    return-object v2
++
++    :cond_z1_has_jobs
+     .line 478
+     invoke-interface {v0}, Ljava/util/List;->size()I
+ 
+     move-result v1
+ 
+     .line 479
+-    const/4 v2, 0x0
+-
+     const/4 v3, 0x0
+ 
+     :goto_d
+@@ -231,10 +249,13 @@
+     .line 468
+     iget-object v0, p0, Lcom/android/settings/print/PrintSettingsFragment$PrintJobsLoader;->mPrintManager:Landroid/print/PrintManager;
+ 
++    if-eqz v0, :cond_z1_rst_clear
++
+     iget-object v1, p0, Lcom/android/settings/print/PrintSettingsFragment$PrintJobsLoader;->mPrintJobStateChangeListener:Landroid/print/PrintManager$PrintJobStateChangeListener;
+ 
+     invoke-virtual {v0, v1}, Landroid/print/PrintManager;->removePrintJobStateChangeListener(Landroid/print/PrintManager$PrintJobStateChangeListener;)V
+ 
++    :cond_z1_rst_clear
+     .line 470
+     const/4 v0, 0x0
+ 
+@@ -272,6 +293,10 @@
+ 
+     if-nez v0, :cond_24
+ 
++    iget-object v0, p0, Lcom/android/settings/print/PrintSettingsFragment$PrintJobsLoader;->mPrintManager:Landroid/print/PrintManager;
++
++    if-eqz v0, :cond_24
++
+     .line 433
+     new-instance v0, Lcom/android/settings/print/PrintSettingsFragment$PrintJobsLoader$1;
+ 
+diff -ruN /tmp/z1_settings_smali_orig/com/android/settings/sound/AudioSwitchPreferenceController.smali /tmp/z1_settings_smali/com/android/settings/sound/AudioSwitchPreferenceController.smali
+--- /tmp/z1_settings_smali_orig/com/android/settings/sound/AudioSwitchPreferenceController.smali	2026-11-29 17:21:53.205223459 +0800
++++ /tmp/z1_settings_smali/com/android/settings/sound/AudioSwitchPreferenceController.smali	2026-11-29 17:41:37.514234998 +0800
+@@ -282,30 +282,41 @@
+     .line 391
+     iget-object v0, p0, Lcom/android/settings/sound/AudioSwitchPreferenceController;->mLocalBluetoothManager:Lcom/android/settingslib/bluetooth/LocalBluetoothManager;
+ 
++    if-eqz v0, :cond_z1_no_bt_reg
++
+     invoke-virtual {v0}, Lcom/android/settingslib/bluetooth/LocalBluetoothManager;->getEventManager()Lcom/android/settingslib/bluetooth/BluetoothEventManager;
+ 
+     move-result-object v0
+ 
++    if-eqz v0, :cond_z1_no_bt_reg
++
+     invoke-virtual {v0, p0}, Lcom/android/settingslib/bluetooth/BluetoothEventManager;->registerCallback(Lcom/android/settingslib/bluetooth/BluetoothCallback;)V
+ 
++    :cond_z1_no_bt_reg
+     .line 392
+     iget-object v0, p0, Lcom/android/settings/sound/AudioSwitchPreferenceController;->mAudioManager:Landroid/media/AudioManager;
+ 
++    if-eqz v0, :cond_z1_no_am_reg
++
+     iget-object v1, p0, Lcom/android/settings/sound/AudioSwitchPreferenceController;->mAudioManagerAudioDeviceCallback:Lcom/android/settings/sound/AudioSwitchPreferenceController$AudioManagerAudioDeviceCallback;
+ 
+     iget-object v2, p0, Lcom/android/settings/sound/AudioSwitchPreferenceController;->mHandler:Landroid/os/Handler;
+ 
+     invoke-virtual {v0, v1, v2}, Landroid/media/AudioManager;->registerAudioDeviceCallback(Landroid/media/AudioDeviceCallback;Landroid/os/Handler;)V
+ 
++    :cond_z1_no_am_reg
+     .line 393
+     iget-object v0, p0, Lcom/android/settings/sound/AudioSwitchPreferenceController;->mMediaRouter:Landroid/media/MediaRouter;
+ 
++    if-eqz v0, :cond_z1_no_mr_reg
++
+     iget-object v1, p0, Lcom/android/settings/sound/AudioSwitchPreferenceController;->mMediaRouterCallback:Lcom/android/settings/sound/AudioSwitchPreferenceController$MediaRouterCallback;
+ 
+     const/4 v2, 0x4
+ 
+     invoke-virtual {v0, v2, v1}, Landroid/media/MediaRouter;->addCallback(ILandroid/media/MediaRouter$Callback;)V
+ 
++    :cond_z1_no_mr_reg
+     .line 396
+     new-instance v0, Landroid/content/IntentFilter;
+ 
+@@ -321,10 +332,13 @@
+     .line 398
+     iget-object v1, p0, Lcom/android/settings/sound/AudioSwitchPreferenceController;->mContext:Landroid/content/Context;
+ 
++    if-eqz v1, :cond_z1_reg_done
++
+     iget-object v2, p0, Lcom/android/settings/sound/AudioSwitchPreferenceController;->mReceiver:Lcom/android/settings/sound/AudioSwitchPreferenceController$WiredHeadsetBroadcastReceiver;
+ 
+     invoke-virtual {v1, v2, v0}, Landroid/content/Context;->registerReceiver(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;)Landroid/content/Intent;
+ 
++    :cond_z1_reg_done
+     .line 399
+     return-void
+ .end method
+@@ -335,33 +349,51 @@
+     .line 402
+     iget-object v0, p0, Lcom/android/settings/sound/AudioSwitchPreferenceController;->mLocalBluetoothManager:Lcom/android/settingslib/bluetooth/LocalBluetoothManager;
+ 
++    if-eqz v0, :cond_z1_no_bt_unreg
++
+     invoke-virtual {v0}, Lcom/android/settingslib/bluetooth/LocalBluetoothManager;->getEventManager()Lcom/android/settingslib/bluetooth/BluetoothEventManager;
+ 
+     move-result-object v0
+ 
++    if-eqz v0, :cond_z1_no_bt_unreg
++
+     invoke-virtual {v0, p0}, Lcom/android/settingslib/bluetooth/BluetoothEventManager;->unregisterCallback(Lcom/android/settingslib/bluetooth/BluetoothCallback;)V
+ 
++    :cond_z1_no_bt_unreg
+     .line 403
+     iget-object v0, p0, Lcom/android/settings/sound/AudioSwitchPreferenceController;->mAudioManager:Landroid/media/AudioManager;
+ 
++    if-eqz v0, :cond_z1_no_am_unreg
++
+     iget-object v1, p0, Lcom/android/settings/sound/AudioSwitchPreferenceController;->mAudioManagerAudioDeviceCallback:Lcom/android/settings/sound/AudioSwitchPreferenceController$AudioManagerAudioDeviceCallback;
+ 
+     invoke-virtual {v0, v1}, Landroid/media/AudioManager;->unregisterAudioDeviceCallback(Landroid/media/AudioDeviceCallback;)V
+ 
++    :cond_z1_no_am_unreg
+     .line 404
+     iget-object v0, p0, Lcom/android/settings/sound/AudioSwitchPreferenceController;->mMediaRouter:Landroid/media/MediaRouter;
+ 
++    if-eqz v0, :cond_z1_no_mr_unreg
++
+     iget-object v1, p0, Lcom/android/settings/sound/AudioSwitchPreferenceController;->mMediaRouterCallback:Lcom/android/settings/sound/AudioSwitchPreferenceController$MediaRouterCallback;
+ 
+     invoke-virtual {v0, v1}, Landroid/media/MediaRouter;->removeCallback(Landroid/media/MediaRouter$Callback;)V
+ 
++    :cond_z1_no_mr_unreg
+     .line 405
+     iget-object v0, p0, Lcom/android/settings/sound/AudioSwitchPreferenceController;->mContext:Landroid/content/Context;
+ 
++    if-eqz v0, :cond_z1_unreg_done
++
+     iget-object v1, p0, Lcom/android/settings/sound/AudioSwitchPreferenceController;->mReceiver:Lcom/android/settings/sound/AudioSwitchPreferenceController$WiredHeadsetBroadcastReceiver;
+ 
++    :try_start_z1_unreg
+     invoke-virtual {v0, v1}, Landroid/content/Context;->unregisterReceiver(Landroid/content/BroadcastReceiver;)V
++    :try_end_z1_unreg
++    .catch Ljava/lang/IllegalArgumentException; {:try_start_z1_unreg .. :try_end_z1_unreg} :catch_z1_unreg
+ 
++    :catch_z1_unreg
++    :cond_z1_unreg_done
+     .line 406
+     return-void
+ .end method
+@@ -411,6 +443,13 @@
+ 
+     .line 323
+     :cond_7
++    iget-object v2, p0, Lcom/android/settings/sound/AudioSwitchPreferenceController;->mProfileManager:Lcom/android/settingslib/bluetooth/LocalBluetoothProfileManager;
++
++    if-nez v2, :cond_z1_has_pm
++
++    return-object v0
++
++    :cond_z1_has_pm
+     const/16 v2, 0x380
+ 
+     invoke-virtual {p0, v1, v2}, Lcom/android/settings/sound/AudioSwitchPreferenceController;->isStreamFromOutputDevice(II)Z
+@@ -426,6 +465,8 @@
+ 
+     move-result-object p1
+ 
++    if-eqz p1, :cond_1a
++
+     invoke-virtual {p1}, Lcom/android/settingslib/bluetooth/A2dpProfile;->getActiveDevice()Landroid/bluetooth/BluetoothDevice;
+ 
+     move-result-object p1
+@@ -451,6 +492,8 @@
+ 
+     move-result-object p1
+ 
++    if-eqz p1, :cond_2e
++
+     invoke-virtual {p1}, Lcom/android/settingslib/bluetooth/HeadsetProfile;->getActiveDevice()Landroid/bluetooth/BluetoothDevice;
+ 
+     move-result-object p1
+@@ -475,10 +518,14 @@
+ 
+     move-result-object p1
+ 
++    if-eqz p1, :cond_5c
++
+     invoke-virtual {p1}, Lcom/android/settingslib/bluetooth/HearingAidProfile;->getActiveDevices()Ljava/util/List;
+ 
+     move-result-object p1
+ 
++    if-eqz p1, :cond_5c
++
+     .line 333
+     invoke-interface {p1}, Ljava/util/List;->iterator()Ljava/util/Iterator;
+ 
+@@ -581,6 +628,11 @@
+     .line 274
+     iget-object v1, p0, Lcom/android/settings/sound/AudioSwitchPreferenceController;->mProfileManager:Lcom/android/settingslib/bluetooth/LocalBluetoothProfileManager;
+ 
++    if-nez v1, :cond_z1_a2dp_pm
++
++    return-object v0
++
++    :cond_z1_a2dp_pm
+     invoke-virtual {v1}, Lcom/android/settingslib/bluetooth/LocalBluetoothProfileManager;->getA2dpProfile()Lcom/android/settingslib/bluetooth/A2dpProfile;
+ 
+     move-result-object v1
+@@ -597,6 +649,12 @@
+ 
+     move-result-object v1
+ 
++    if-nez v1, :cond_z1_a2dp_list
++
++    return-object v0
++
++    :cond_z1_a2dp_list
++
+     .line 279
+     invoke-interface {v1}, Ljava/util/List;->iterator()Ljava/util/Iterator;
+ 
+@@ -653,6 +711,11 @@
+     .line 292
+     iget-object v1, p0, Lcom/android/settings/sound/AudioSwitchPreferenceController;->mProfileManager:Lcom/android/settingslib/bluetooth/LocalBluetoothProfileManager;
+ 
++    if-nez v1, :cond_z1_ha_pm
++
++    return-object v0
++
++    :cond_z1_ha_pm
+     invoke-virtual {v1}, Lcom/android/settingslib/bluetooth/LocalBluetoothProfileManager;->getHearingAidProfile()Lcom/android/settingslib/bluetooth/HearingAidProfile;
+ 
+     move-result-object v1
+@@ -674,6 +737,12 @@
+ 
+     move-result-object v3
+ 
++    if-nez v3, :cond_z1_ha_list
++
++    return-object v0
++
++    :cond_z1_ha_list
++
+     .line 298
+     invoke-interface {v3}, Ljava/util/List;->iterator()Ljava/util/Iterator;
+ 
+@@ -752,6 +821,11 @@
+     .line 256
+     iget-object v1, p0, Lcom/android/settings/sound/AudioSwitchPreferenceController;->mProfileManager:Lcom/android/settingslib/bluetooth/LocalBluetoothProfileManager;
+ 
++    if-nez v1, :cond_z1_hfp_pm
++
++    return-object v0
++
++    :cond_z1_hfp_pm
+     invoke-virtual {v1}, Lcom/android/settingslib/bluetooth/LocalBluetoothProfileManager;->getHeadsetProfile()Lcom/android/settingslib/bluetooth/HeadsetProfile;
+ 
+     move-result-object v1
+@@ -768,6 +842,12 @@
+ 
+     move-result-object v1
+ 
++    if-nez v1, :cond_z1_hfp_list
++
++    return-object v0
++
++    :cond_z1_hfp_list
++
+     .line 261
+     invoke-interface {v1}, Ljava/util/List;->iterator()Ljava/util/Iterator;
+ 
+diff -ruN /tmp/z1_settings_smali_orig/com/android/settings/sound/HandsFreeProfileOutputPreferenceController.smali /tmp/z1_settings_smali/com/android/settings/sound/HandsFreeProfileOutputPreferenceController.smali
+--- /tmp/z1_settings_smali_orig/com/android/settings/sound/HandsFreeProfileOutputPreferenceController.smali	2026-11-29 17:21:53.204087854 +0800
++++ /tmp/z1_settings_smali/com/android/settings/sound/HandsFreeProfileOutputPreferenceController.smali	2026-11-29 17:40:25.128514328 +0800
+@@ -35,6 +35,11 @@
+     :cond_9
+     iget-object v0, p0, Lcom/android/settings/sound/HandsFreeProfileOutputPreferenceController;->mProfileManager:Lcom/android/settingslib/bluetooth/LocalBluetoothProfileManager;
+ 
++    if-nez v0, :cond_z1_pm
++
++    return-void
++
++    :cond_z1_pm
+     invoke-virtual {v0}, Lcom/android/settingslib/bluetooth/LocalBluetoothProfileManager;->getHearingAidProfile()Lcom/android/settingslib/bluetooth/HearingAidProfile;
+ 
+     move-result-object v0
+diff -ruN /tmp/z1_settings_smali_orig/com/android/settings/sound/MediaOutputPreferenceController.smali /tmp/z1_settings_smali/com/android/settings/sound/MediaOutputPreferenceController.smali
+--- /tmp/z1_settings_smali_orig/com/android/settings/sound/MediaOutputPreferenceController.smali	2026-11-29 17:21:53.204429570 +0800
++++ /tmp/z1_settings_smali/com/android/settings/sound/MediaOutputPreferenceController.smali	2026-11-29 17:40:23.179464482 +0800
+@@ -22,12 +22,15 @@
+     .line 107
+     iget-object v0, p0, Lcom/android/settings/sound/MediaOutputPreferenceController;->mAudioManager:Landroid/media/AudioManager;
+ 
++    if-eqz v0, :cond_z1_ret
++
+     invoke-virtual {v0}, Landroid/media/AudioManager;->getMode()I
+ 
+     move-result v0
+ 
+     if-eqz v0, :cond_9
+ 
++    :cond_z1_ret
+     .line 108
+     return-void
+ 
+@@ -35,6 +38,11 @@
+     :cond_9
+     iget-object v0, p0, Lcom/android/settings/sound/MediaOutputPreferenceController;->mProfileManager:Lcom/android/settingslib/bluetooth/LocalBluetoothProfileManager;
+ 
++    if-nez v0, :cond_z1_pm
++
++    return-void
++
++    :cond_z1_pm
+     invoke-virtual {v0}, Lcom/android/settingslib/bluetooth/LocalBluetoothProfileManager;->getHearingAidProfile()Lcom/android/settingslib/bluetooth/HearingAidProfile;
+ 
+     move-result-object v0
+diff -ruN /tmp/z1_settings_smali_orig/com/android/settings/wfd/WifiDisplaySettings.smali /tmp/z1_settings_smali/com/android/settings/wfd/WifiDisplaySettings.smali
+--- /tmp/z1_settings_smali_orig/com/android/settings/wfd/WifiDisplaySettings.smali	2026-11-29 17:21:53.217915583 +0800
++++ /tmp/z1_settings_smali/com/android/settings/wfd/WifiDisplaySettings.smali	2026-11-29 17:42:59.969915140 +0800
+@@ -1599,6 +1599,8 @@
+     .line 138
+     iget-object v0, p0, Lcom/android/settings/wfd/WifiDisplaySettings;->mWifiP2pManager:Landroid/net/wifi/p2p/WifiP2pManager;
+ 
++    if-eqz v0, :cond_z1_no_p2p
++
+     invoke-static {}, Landroid/os/Looper;->getMainLooper()Landroid/os/Looper;
+ 
+     move-result-object v1
+@@ -1611,6 +1613,8 @@
+ 
+     iput-object p1, p0, Lcom/android/settings/wfd/WifiDisplaySettings;->mWifiP2pChannel:Landroid/net/wifi/p2p/WifiP2pManager$Channel;
+ 
++    :cond_z1_no_p2p
++
+     .line 140
+     const p1, 0x7f1500b7
+ 
+@@ -1800,12 +1804,16 @@
+     .line 175
+     iget-object v1, p0, Lcom/android/settings/wfd/WifiDisplaySettings;->mRouter:Landroid/media/MediaRouter;
+ 
++    if-eqz v1, :cond_z1_no_router_start
++
+     iget-object v2, p0, Lcom/android/settings/wfd/WifiDisplaySettings;->mRouterCallback:Landroid/media/MediaRouter$Callback;
+ 
+     const/4 v3, 0x4
+ 
+     invoke-virtual {v1, v3, v2, v0}, Landroid/media/MediaRouter;->addCallback(ILandroid/media/MediaRouter$Callback;I)V
+ 
++    :cond_z1_no_router_start
++
+     .line 178
+     const/4 v0, -0x1
+ 
+@@ -1848,10 +1856,14 @@
+     .line 191
+     iget-object v0, p0, Lcom/android/settings/wfd/WifiDisplaySettings;->mRouter:Landroid/media/MediaRouter;
+ 
++    if-eqz v0, :cond_z1_no_router_stop
++
+     iget-object v1, p0, Lcom/android/settings/wfd/WifiDisplaySettings;->mRouterCallback:Landroid/media/MediaRouter$Callback;
+ 
+     invoke-virtual {v0, v1}, Landroid/media/MediaRouter;->removeCallback(Landroid/media/MediaRouter$Callback;)V
+ 
++    :cond_z1_no_router_stop
++
+     .line 193
+     invoke-direct {p0}, Lcom/android/settings/wfd/WifiDisplaySettings;->unscheduleUpdate()V
+ 
+diff -ruN /tmp/z1_settings_smali_orig/com/android/settingslib/bluetooth/CachedBluetoothDevice.smali /tmp/z1_settings_smali/com/android/settingslib/bluetooth/CachedBluetoothDevice.smali
+--- /tmp/z1_settings_smali_orig/com/android/settingslib/bluetooth/CachedBluetoothDevice.smali	2026-11-29 17:21:53.254635187 +0800
++++ /tmp/z1_settings_smali/com/android/settingslib/bluetooth/CachedBluetoothDevice.smali	2026-11-29 17:39:32.120537002 +0800
+@@ -527,12 +527,20 @@
+ 
+     move-result-object v0
+ 
++    if-eqz v0, :cond_z1_ha_null
++
+     iget-object v1, p0, Lcom/android/settingslib/bluetooth/CachedBluetoothDevice;->mDevice:Landroid/bluetooth/BluetoothDevice;
+ 
+     invoke-interface {v0, v1}, Ljava/util/List;->contains(Ljava/lang/Object;)Z
+ 
+     move-result v0
+ 
++    goto :goto_z1_ha_set
++
++    :cond_z1_ha_null
++    const/4 v0, 0x0
++
++    :goto_z1_ha_set
+     iput-boolean v0, p0, Lcom/android/settingslib/bluetooth/CachedBluetoothDevice;->mIsActiveDeviceHearingAid:Z
+ 
+     .line 663
+@@ -894,14 +902,16 @@
+ 
+     move-result-object v0
+ 
++    const/4 v2, 0x2
++
++    if-eqz v0, :cond_56
++
+     invoke-virtual {v0}, Landroid/bluetooth/BluetoothClass;->getDeviceClass()I
+ 
+     move-result v0
+ 
+     const/16 v1, 0x408
+ 
+-    const/4 v2, 0x2
+-
+     if-eq v0, v1, :cond_3c
+ 
+     iget-object v0, p0, Lcom/android/settingslib/bluetooth/CachedBluetoothDevice;->mDevice:Landroid/bluetooth/BluetoothDevice;
+@@ -911,6 +921,8 @@
+ 
+     move-result-object v0
+ 
++    if-eqz v0, :cond_56
++
+     invoke-virtual {v0}, Landroid/bluetooth/BluetoothClass;->getDeviceClass()I
+ 
+     move-result v0
+diff -ruN /tmp/z1_settings_smali_orig/com/android/settingslib/bluetooth/LocalBluetoothProfileManager$StateChangedHandler.smali /tmp/z1_settings_smali/com/android/settingslib/bluetooth/LocalBluetoothProfileManager$StateChangedHandler.smali
+--- /tmp/z1_settings_smali_orig/com/android/settingslib/bluetooth/LocalBluetoothProfileManager$StateChangedHandler.smali	2026-11-29 17:21:53.255162529 +0800
++++ /tmp/z1_settings_smali/com/android/settingslib/bluetooth/LocalBluetoothProfileManager$StateChangedHandler.smali	2026-11-29 17:39:34.025532526 +0800
+@@ -209,6 +209,8 @@
+ 
+     move-result-object p1
+ 
++    if-eqz p1, :cond_6d
++
+     invoke-virtual {p2}, Lcom/android/settingslib/bluetooth/CachedBluetoothDevice;->getDevice()Landroid/bluetooth/BluetoothDevice;
+ 
+     move-result-object v2
