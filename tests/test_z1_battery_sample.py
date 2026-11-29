@@ -273,6 +273,21 @@ class AnalyzerTests(unittest.TestCase):
         self.assertEqual(result["elapsed_s"], 6)
         self.assertEqual(result["supplies"]["battery"]["voltage_now_uV"]["delta"], 50000)
 
+    def test_restart_voltage_transients_preserve_published_rtc_capacity(self):
+        # Regression trace: terminal boost/sag is not an SOC observation.
+        report = analyzer.analyze(tsv([
+            ("1.0", [battery(3759000, 59, "Charging"), usb(1)]),
+            ("2.0", [battery(4290000, 59, "Charging"), usb(1)]),
+            ("3.0", [battery(3461000, 59, "Not charging"), usb(1)]),
+            ("4.0", [battery(3582000, 59, "Charging"), usb(1)]),
+        ]))
+        values = report["supplies"]["battery"]
+        self.assertEqual(values["capacity_pct"]["first"], 59)
+        self.assertEqual(values["capacity_pct"]["last"], 59)
+        self.assertEqual(values["capacity_pct"]["delta"], 0)
+        self.assertEqual(report["plug_observations"], [])
+        self.assertIn("Not charging", values["reported_statuses"])
+
     def test_missing_capacity_is_never_estimated(self):
         result = analyzer.analyze(tsv([("1.0", [battery(3000000), usb(0)]),
                                        ("2.0", [battery(4200000), usb(1)])]))

@@ -27,21 +27,60 @@ int main(void)
 	const struct z1_oam_profile profile = { points, 4 };
 	struct z1_oam_state state = {};
 
-	assert(z1_battery_seed_soc(2, 59, 3582, true) == 2);
-	assert(z1_battery_seed_soc(59, 2, 3759, true) == 59);
-	assert(z1_battery_seed_soc(60, 99, 3759, true) == 99);
-	assert(z1_battery_seed_soc(60, 100, 3759, true) == 60);
-	assert(z1_battery_seed_soc(61, 100, 3759, true) == 100);
-	assert(z1_battery_seed_soc(40, 1, 3759, true) == 1);
-	assert(z1_battery_seed_soc(40, 0, 3759, true) == 40);
-	assert(z1_battery_seed_soc(80, 101, 3759, true) == 80);
-	assert(z1_battery_seed_soc(60, -1, 3759, true) == 60);
-	assert(z1_battery_seed_soc(5, 39, 3550, false) == 5);
-	assert(z1_battery_seed_soc(6, 39, 3550, false) == 39);
-	assert(z1_battery_seed_soc(5, 39, 3550, true) == 39);
-	assert(z1_battery_seed_soc(2, 39, 3450, true) == 2);
-	assert(z1_battery_seed_soc(2, 39, 3400, true) == 2);
-	assert(z1_battery_seed_soc(2, 39, 3451, true) == 39);
+	/* Raw ADC8 calibration and valid OCV never depend on boot BATSNS. */
+	assert(z1_battery_boot_ocv_mv(4080, true) == 3880);
+	assert(z1_battery_boot_ocv_mv(3880, false) == 3880);
+	assert(z1_battery_boot_ocv_mv(3400, false) == 3400);
+	assert(z1_battery_boot_ocv_mv(4350, false) == 4350);
+	assert(z1_battery_boot_ocv_mv(4351, false) == -1);
+	assert(z1_battery_boot_ocv_mv(4451, true) == -1);
+	assert(z1_battery_boot_ocv_mv(4450, true) == 4250);
+	assert(z1_battery_boot_ocv_mv(0, true) == -1);
+	assert(z1_battery_boot_ocv_mv(907, false) == -1);
+	assert(z1_battery_boot_ocv_mv(7207, false) == -1);
+	assert(z1_battery_boot_ocv_mv(2999, false) == -1);
+	for (int mode = 0; mode <= 9; mode++) {
+		/* Cold-load sag does not veto an independent valid OCV. */
+		assert(z1_battery_seed_soc(60, -1, 3538, true, 3880, mode) == 60);
+		/* Same retained59 survives charge boost and restart sag. */
+		assert(z1_battery_seed_soc(100, 59, 4290, true, -1, mode) == 59);
+		assert(z1_battery_seed_soc(0, 59, 3461, true, -1, mode) == 59);
+		assert(z1_battery_seed_soc(2, 59, 3582, true, -1, mode) == 59);
+		assert(z1_battery_seed_soc(0, 59, 3461, false, 3880, mode) == 59);
+	}
+	for (int byte = -1; byte <= 255; byte++) {
+		int expected = byte >= 1 && byte <= 100 ? byte : 60;
+		assert(z1_battery_seed_soc(60, byte, 3538, true, 3880, 0) == expected);
+	}
+	/* No claimed reset-cause information in NORMAL/KPOC mode. */
+	assert(z1_battery_seed_soc(100, 2, 4280, false, 4280, 0) == 2);
+	/* On unknown paths, independently agreeing unplugged samples detect
+	 * a grossly inconsistent retained value; a loaded sample cannot. */
+	assert(z1_battery_seed_soc(100, 2, 4280, false, 4280, -1) == 100);
+	assert(z1_battery_seed_soc(0, 90, 3300, false, 3300, -1) == 0);
+	assert(z1_battery_seed_soc(60, 2, 3538, false, 3880, -1) == 2);
+	assert(z1_battery_seed_soc(100, 2, 4290, true, 4290, -1) == 2);
+	assert(z1_battery_seed_soc(0, 59, 3461, false, -1, -1) == 59);
+	for (int soc = -1; soc <= 101; soc++) {
+		assert(z1_battery_persist_soc(soc, false) == -1);
+		int expected = soc < 0 || soc > 100 ? -1 : (soc ? soc : 1);
+		assert(z1_battery_persist_soc(soc, true) == expected);
+	}
+	/* One boot transient must not fill a thirty-observation low window. */
+	struct z1_battery_ui ui = {};
+	assert(z1_battery_ui_update(&ui, 59, 3300, true) == 59);
+	for (int i = 0; i < 40; i++)
+		assert(z1_battery_ui_update(&ui, 59, 3800, true) == 59);
+	ui = (struct z1_battery_ui){};
+	for (int i = 0; i < Z1_UI_LOW_CONFIRM_SWEEPS - 1; i++)
+		assert(z1_battery_ui_update(&ui, 59, 3300, false) == 59);
+	assert(z1_battery_ui_update(&ui, 59, 3300, false) == 58);
+	for (int i = 0; i < 100; i++)
+		z1_battery_ui_update(&ui, 0, 3300, false);
+	assert(ui.capacity == 0);
+	ui = (struct z1_battery_ui){};
+	for (int i = 0; i < 100; i++)
+		assert(z1_battery_ui_update(&ui, 100, 4280, true) == 100);
 
 	assert(z1_oam_init(&state, &profile, 3800));
 	assert(state.d0 == 40 && state.d5 == 40 && state.r1_mohms == 250);

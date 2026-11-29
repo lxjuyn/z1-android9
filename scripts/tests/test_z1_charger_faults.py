@@ -78,12 +78,20 @@ def main():
     ):
         require(source, fragment, label)
 
+    probe = extract_function(source, "static int z1_charger_probe(")
+    require(probe, "schedule_delayed_work(&chg->poll_work, 0)",
+            "immediate initial policy evaluation")
+    require(probe, "power_supply_reg_notifier(&chg->battery_nb)",
+            "battery-registration retry")
     charger_struct = extract_braced(source, "struct z1_charger {")
     temp_enum = extract_braced(source, "enum z1_temp_gate {")
     functions = "\n\n".join(
         extract_function(source, signature)
         for signature in (
             "static int z1_charger_read_online(",
+            "static int z1_charger_read_batsns_uv(",
+            "static int z1_charger_read_vcdt_mv(",
+            "static int z1_charger_get_property(",
             "static int z1_charger_hw_init(",
             "static int z1_charger_enable(",
             "static int z1_charger_disable(",
@@ -94,6 +102,7 @@ def main():
             "static void z1_charger_stop(",
             "static void z1_charger_remove(",
             "static void z1_charger_shutdown(",
+            "static int z1_charger_battery_event(",
         )
     )
     define_names = (
@@ -146,15 +155,19 @@ def main():
 #include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+typedef int64_t s64;
 struct device { int unused; };
 struct delayed_work { int unused; };
 struct iio_channel { int unused; };
 struct mutex { int held; };
-struct power_supply { int unused; };
+struct power_supply_desc { const char *name; };
+struct power_supply { const struct power_supply_desc *desc; };
+struct notifier_block { int unused; };
 struct z1_charger;
 struct platform_device {
 	struct z1_charger *drvdata;
@@ -167,6 +180,12 @@ static void mutex_unlock(struct mutex *lock);
 static void cancel_delayed_work_sync(struct delayed_work *work);
 static struct z1_charger *platform_get_drvdata(struct platform_device *pdev);
 static void power_supply_put(struct power_supply *psy);
+static int mod_delayed_work(void *wq, struct delayed_work *work, int delay);
+#define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+#define PSY_EVENT_PROP_CHANGED 1
+#define NOTIFY_DONE 0
+#define NOTIFY_OK 1
+#define system_wq NULL
 static void check_impl(int condition, const char *expression, int line);
 #define CHECK(expression) check_impl(!!(expression), #expression, __LINE__)
 
@@ -176,7 +195,15 @@ union power_supply_propval {
 
 enum power_supply_property {
 	POWER_SUPPLY_PROP_TEMP = 0,
+	POWER_SUPPLY_PROP_VOLTAGE_NOW,
+	POWER_SUPPLY_PROP_STATUS,
+	POWER_SUPPLY_PROP_PRESENT,
+	POWER_SUPPLY_PROP_ONLINE,
 };
+
+#define POWER_SUPPLY_STATUS_DISCHARGING 1
+#define POWER_SUPPLY_STATUS_CHARGING 2
+#define POWER_SUPPLY_STATUS_NOT_CHARGING 3
 
 #define BIT(n) (1u << (n))
 
@@ -227,9 +254,20 @@ struct regmap {
 };
 
 static struct regmap map;
+static struct z1_charger *property_charger;
+static void *power_supply_get_drvdata(struct power_supply *psy)
+{
+	return property_charger;
+}
 static int battery_present;
 static int battery_temp = 250;
 static int battery_temp_error;
+static int battery_voltage = 3582000;
+static int battery_voltage_error;
+static int adc_mv = 3461;
+static int adc_error;
+static int adc_reads;
+static int immediate_work;
 static int battery_lookups;
 static int battery_reads;
 static int power_supply_changes;
@@ -325,6 +363,10 @@ static int power_supply_get_property(struct power_supply *psy,
 				     enum power_supply_property property,
 				     union power_supply_propval *value)
 {
+	if (property == POWER_SUPPLY_PROP_VOLTAGE_NOW && psy == &battery) {
+		value->intval = battery_voltage;
+		return battery_voltage_error;
+	}
 	if (psy != &battery || property != POWER_SUPPLY_PROP_TEMP) {
 		fprintf(stderr, "FAIL unexpected battery property read\n");
 		exit(1);
@@ -343,6 +385,14 @@ static void power_supply_changed(struct power_supply *psy)
 		exit(1);
 	}
 	power_supply_changes++;
+}
+
+static int iio_read_channel_processed(struct iio_channel *channel, int *mv)
+{
+	if (!channel) abort();
+	adc_reads++;
+	*mv = adc_mv;
+	return adc_error;
 }
 
 #define dev_dbg(...) ((void)0)
@@ -370,6 +420,10 @@ static void reset_harness(void)
 	battery_present = 0;
 	battery_temp = 250;
 	battery_temp_error = 0;
+	battery_voltage_error = 0;
+	adc_error = 0;
+	adc_reads = 0;
+	immediate_work = 0;
 	battery_lookups = 0;
 	battery_reads = 0;
 	power_supply_changes = 0;
@@ -406,6 +460,13 @@ static void mutex_unlock(struct mutex *lock)
 {
 	CHECK(lock->held);
 	lock->held = 0;
+}
+
+static int mod_delayed_work(void *wq, struct delayed_work *work, int delay)
+{
+	CHECK(delay == 0);
+	immediate_work++;
+	return 0;
 }
 
 static void cancel_delayed_work_sync(struct delayed_work *work)
@@ -971,8 +1032,105 @@ static void test_unplug_edge(void)
 	puts("PASS unplug-edge-once-with-safe-disable-and-retry");
 }
 
+static void test_batsns_probe_order_and_reference_release(void)
+{
+	struct z1_charger chg;
+	struct iio_channel adc;
+	int uv = -1;
+
+	reset_charger(&chg);
+	CHECK(z1_charger_read_batsns_uv(&chg, &uv) == -ENODEV);
+	CHECK(uv == -1);
+	chg.chan_batsns = &adc;
+	CHECK(z1_charger_read_batsns_uv(&chg, &uv) == 0);
+	CHECK(uv == 3461000);
+	CHECK(adc_reads == 1);
+	CHECK(power_supply_puts == 0);
+	battery_present = 1;
+	CHECK(z1_charger_read_batsns_uv(&chg, &uv) == 0);
+	CHECK(uv == 3582000);
+	CHECK(adc_reads == 1);
+	CHECK(power_supply_puts == 1);
+	battery_voltage_error = -ENODATA;
+	CHECK(z1_charger_read_batsns_uv(&chg, &uv) == 0);
+	CHECK(uv == 3461000);
+	CHECK(adc_reads == 2);
+	CHECK(power_supply_puts == 2);
+	adc_error = -EIO;
+	uv = -1;
+	CHECK(z1_charger_read_batsns_uv(&chg, &uv) == -EIO);
+	CHECK(uv == -1);
+	CHECK(power_supply_puts == 3);
+	puts("PASS BATSNS-before-battery-probe-and-fallback-errors-refcounts");
+}
+
+static void test_battery_probe_notification(void)
+{
+	struct z1_charger chg;
+	const struct power_supply_desc desc = { .name = "battery" };
+	const struct power_supply_desc usb_desc = { .name = "usb" };
+	struct power_supply psy = { .desc = &desc };
+
+	reset_charger(&chg);
+	CHECK(z1_charger_battery_event(&chg.battery_nb, PSY_EVENT_PROP_CHANGED,
+				      &psy) == NOTIFY_OK);
+	CHECK(immediate_work == 0);
+	chg.ready = true;
+	CHECK(z1_charger_battery_event(&chg.battery_nb, 0, &psy) == NOTIFY_DONE);
+	CHECK(immediate_work == 0);
+	CHECK(z1_charger_battery_event(&chg.battery_nb, PSY_EVENT_PROP_CHANGED,
+				      &psy) == NOTIFY_OK);
+	CHECK(immediate_work == 1);
+	psy.desc = &usb_desc;
+	z1_charger_battery_event(&chg.battery_nb, PSY_EVENT_PROP_CHANGED, &psy);
+	CHECK(immediate_work == 1);
+	psy.desc = &desc;
+	chg.bat_psy = &battery;
+	z1_charger_battery_event(&chg.battery_nb, PSY_EVENT_PROP_CHANGED, &psy);
+	CHECK(immediate_work == 1);
+	chg.bat_psy = NULL;
+	chg.stopping = true;
+	z1_charger_battery_event(&chg.battery_nb, PSY_EVENT_PROP_CHANGED, &psy);
+	CHECK(immediate_work == 1);
+	puts("PASS battery-probe-retry-no-USB-feedback-no-reschedule-after-stop");
+}
+
+static void test_status_separates_cable_from_charge(void)
+{
+	struct z1_charger chg;
+	union power_supply_propval val;
+
+	reset_charger(&chg);
+	property_charger = &chg;
+	map.regs[MT6323_CHR_CON0] = BIT(Z1_CHR_CON0_RGS_CHRDET_SHIFT);
+	CHECK(z1_charger_get_property(chg.psy, POWER_SUPPLY_PROP_ONLINE, &val) == 0);
+	CHECK(val.intval == 1);
+	CHECK(z1_charger_get_property(chg.psy, POWER_SUPPLY_PROP_STATUS, &val) == 0);
+	CHECK(val.intval == POWER_SUPPLY_STATUS_NOT_CHARGING);
+	chg.charging = true;
+	map.regs[MT6323_CHR_CON0] |= Z1_CHR_CON0_CHR_EN | Z1_CHR_CON0_CSDAC_EN;
+	CHECK(z1_charger_get_property(chg.psy, POWER_SUPPLY_PROP_STATUS, &val) == 0);
+	CHECK(val.intval == POWER_SUPPLY_STATUS_CHARGING);
+	chg.disable_pending = true;
+	CHECK(z1_charger_get_property(chg.psy, POWER_SUPPLY_PROP_STATUS, &val) == 0);
+	CHECK(val.intval == POWER_SUPPLY_STATUS_NOT_CHARGING);
+	chg.disable_pending = false;
+	map.regs[MT6323_CHR_CON0] &= ~Z1_CHR_CON0_CHR_EN;
+	CHECK(z1_charger_get_property(chg.psy, POWER_SUPPLY_PROP_STATUS, &val) == 0);
+	CHECK(val.intval == POWER_SUPPLY_STATUS_NOT_CHARGING);
+	map.regs[MT6323_CHR_CON0] = 0;
+	CHECK(z1_charger_get_property(chg.psy, POWER_SUPPLY_PROP_STATUS, &val) == 0);
+	CHECK(val.intval == POWER_SUPPLY_STATUS_DISCHARGING);
+	map.fault_at = map.operation_count;
+	CHECK(z1_charger_get_property(chg.psy, POWER_SUPPLY_PROP_STATUS, &val) == -EIO);
+	puts("PASS actual-STATUS-probe-disabled-watchdog-expiry-unplug-read-error");
+}
+
 int main(void)
 {
+	test_status_separates_cable_from_charge();
+	test_battery_probe_notification();
+	test_batsns_probe_order_and_reference_release();
 	test_enable_success();
 	test_enable_fault_injection();
 	test_enable_master_readback();
@@ -1020,4 +1178,10 @@ int main(void)
 
 
 if __name__ == "__main__":
+    main()
+
+
+def test_charger_faults(monkeypatch):
+    import sys
+    monkeypatch.setattr(sys, "argv", [__file__])
     main()
