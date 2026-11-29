@@ -65,6 +65,7 @@ def harness(codec):
 #define mt6323_mic_event 0
 #define mt6323_clk_event 0
 #define mt6323_newif_event 0
+#define z1_headphone_event 0
 ''' + block(header, 'enum snd_soc_dapm_type') + r''';
 struct snd_soc_dapm_path;
 struct snd_soc_dapm_widget {
