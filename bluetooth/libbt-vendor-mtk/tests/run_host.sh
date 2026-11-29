@@ -23,6 +23,7 @@ printf 'SOURCE sha256=%s\n' "$source_hash"
   "-DZ1_BT_DEVICE_PATH=\"$work/stpbt\"" \
   "$work/libbt-vendor-mtk.c" "$here/loader_fixture.c" -ldl \
   -Wl,--no-undefined -Wl,--wrap=dlopen -Wl,--wrap=dlclose \
+  -Wl,--wrap=open -Wl,--wrap=clock_gettime -Wl,--wrap=nanosleep \
   -o "$work/libbt-vendor-host.so"
 for variant in good missing-enable missing-disable; do
   define=()
@@ -33,7 +34,7 @@ for variant in good missing-enable missing-disable; do
 done
 printf 'Deliberately invalid ELF test fixture\n' > "$work/invalid/libbluetoothdrv.so"
 "$cc" "${flags[@]}" -I"$here/include" "$here/test_vendor.c" -ldl -o "$work/test_vendor"
-tests=(lifecycle fd-zero close-retry direct-fallback unready-nvram force-direct-ready missing-enable missing-disable dlopen-missing dlopen-invalid)
+tests=(lifecycle fd-zero close-retry direct-fallback recovery-matrix unready-nvram force-direct-ready missing-enable missing-disable dlopen-missing dlopen-invalid)
 [[ $probe == 0 ]] || tests+=(cleanup-disable-failure)
 failed=0
 for test in "${tests[@]}"; do

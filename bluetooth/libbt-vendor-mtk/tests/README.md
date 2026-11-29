@@ -19,24 +19,39 @@ process with a 20-second timeout.
 
 ## Cases and observed results
 
-Verified on 2026-11-21 against production SHA-256
-`0a23a9943a40d762fd68e5b9e089e29e1cc5ab4bd70c66826677779d29e10e74`.
-Normal, ASan/UBSan, explicit probe, and ASan/UBSan explicit probe all exited 0.
+Verified on 2026-11-29 against production SHA-256
+`230171f2f7e9aa8c8b8a89e81ee8d80cb02a426f1e8fdd0f9d30835da5220c03`.
+Default run: 11 cases / 1,077 assertions; explicit cleanup probe: 12 cases /
+1,420 assertions; both have zero failures. ASan/UBSan also pass with
+`ASAN_OPTIONS=detect_leaks=0 SANITIZE=1`: LeakSanitizer's process inspection is
+not supported under this runtime's ptrace sandbox, so its default run fails at
+exit. Descriptor ownership is independently checked with actual anonymous pipes,
+`fcntl(F_GETFD)`, factory counters and a guard that reuses the exact closed fd.
 
-| Case | Assertions | What it checks | Result |
-| --- | ---: | --- | --- |
-| `lifecycle` | 138 | Callback size/null validation; pre-init operations; duplicate init/open; all HCI channel slots; synchronous firmware result; enable failure/retry; repeated power cycles; close/power-off/cleanup ordering; no double-disable; callback cleanup; unsupported SCO/audio; optional callbacks; LPM/epilog | Pass |
-| `fd-zero` | 33 | fd=0 is a valid controller fd, shared by all four slots; FW_CFG succeeds; close and cleanup both disable fd=0 once | Pass |
-| `close-retry` | 368 | Explicit close failure plus the real-fd cleanup regression below, included in the default suite | Pass |
-| `direct-fallback` | 48 | Factory enable failure waits two seconds for a WMT whole-chip reset to settle, then falls back to the direct stpbt/H4 descriptor through userial close, cleanup, and power-off paths; the adapter closes only descriptors it owns | Pass |
-| `missing-enable` | 34 | Missing `mtk_bt_enable` yields `-ENOSYS`; handle unload; no stale callbacks; healthy init retry without cleanup | Pass |
-| `missing-disable` | 34 | Missing `mtk_bt_disable` yields `-ENOSYS`; handle unload; healthy init retry without cleanup | Pass |
-| `dlopen-missing` | 34 | Nonexistent fixture yields `-ENOENT`; no acquired handle; healthy retry | Pass |
-| `dlopen-invalid` | 34 | Invalid ELF yields `-ENOENT`; no acquired handle; healthy retry | Pass |
-| `cleanup-disable-failure` (explicit probe) | 343 | Real pipe fd remains open through repeated `-EIO`/`-1`; no driver unload or stale callback; cleanup/close/power-off retries; successful release followed by reinit; reused fd not closed by stale teardown | Pass |
+- `lifecycle`, `fd-zero`, `close-retry`: init validation, callback contracts,
+  fd zero, repeated factory/direct transitions, retained factory close failures,
+  recovery and teardown ordering; 543 assertions.
+- `direct-fallback`, `unready-nvram`, `force-direct-ready`: factory failure,
+  absent NVRAM and diagnostic direct path; 86 assertions.
+- `recovery-matrix`: 20 combinations / 312 assertions using the **current
+  production source** with host-only open/clock/sleep wrappers. Both fallback
+  and direct-only paths check immediate success (zero sleeps), each transient
+  errno (ENODEV/EBUSY/EAGAIN/EIO), mixed recovery on the fourth attempt, permanent
+  EACCES, exhausted retry count, a 20-second blocking retry, and EINTR/scheduler
+  delay crossing the monotonic deadline. Failed opens publish all channels as
+  -1 and FW_CFG failure; successful opens own one fd and close exactly once.
+- Missing enable/disable symbols and missing/invalid driver ELF: four cases /
+  136 assertions, with real loader unload and healthy retry.
+- `cleanup-disable-failure` (explicit additional probe): 343 assertions.
 
-Default suite: 8 cases, 727 assertions, 0 failures. Explicit probe: 9 cases,
-1,070 assertions, 0 failures. Counts reflect the verified host fd allocation.
+Direct H4 now tries immediately and retries transient errors at 250ms intervals,
+at most four total opens. Recovery has a one-second CLOCK_MONOTONIC budget
+starting after the initial direct-open failure; subsequent open calls and
+interrupted sleeps count toward it. A synchronous stpbt kernel open can block
+past that budget, so the adapter then stops further retries. This is an added
+userspace recovery bound, **not** a guarantee that USERIAL_OPEN completes within
+one second: fixing WMT's underlying synchronous timeout belongs in the driver.
+There is no unconditional two-second sleep after factory enable failure.
 
 ## Cleanup ownership and recovery contract
 
@@ -136,15 +151,10 @@ tags, host loader names, RPATH/RUNPATH/TEXTREL, and test-hook exports. The ARM b
 uses no host loader wrapper or mock code. `--no-undefined` means link-time symbol
 resolution against NDK libraries; normal imported dynamic symbols remain UND.
 
-The candidate has **not** been deployed or run on the board. The cleanup repair
-and regression are included in the current source snapshot. The unchanged build
-script still emits a historical `known_limitations` string saying the probe is
-expected to fail on `d020ef5`; that hard-coded statement does not describe the
-source hash verified above. Use the archived source hash and actual probe logs;
-do not treat the old metadata sentence as a new test result. The script itself
-is outside this repair's edit scope. No old candidate is overwritten. No image,
-service, Git index, commit, push, GPS, or device configuration is changed by these
-scripts.
+The candidate has **not** been deployed or run on the board. The build metadata
+records the current bounded retry policy; source hash, host log, exact compiler
+command and ABI evidence are retained alongside the ARM product. No image,
+service, GPS or device configuration is changed by these scripts.
 
 ## Provenance
 

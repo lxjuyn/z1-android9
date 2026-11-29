@@ -1,0 +1,5 @@
+--- a/hardware/interfaces/bluetooth/1.0/default/bluetooth_hci.cc
++++ b/hardware/interfaces/bluetooth/1.0/default/bluetooth_hci.cc
+@@ -106 +106 @@
+-  unlink_cb_(death_recipient_);
++  if (unlink_cb_) unlink_cb_(death_recipient_);

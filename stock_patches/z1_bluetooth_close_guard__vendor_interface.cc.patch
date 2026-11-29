@@ -1,0 +1,6 @@
+--- a/hardware/interfaces/bluetooth/1.0/default/vendor_interface.cc
++++ b/hardware/interfaces/bluetooth/1.0/default/vendor_interface.cc
+@@ -176,2 +176 @@
+-  LOG_ALWAYS_FATAL_IF(!g_vendor_interface, "%s: No Vendor interface!",
+-                      __func__);
++  if (!g_vendor_interface) return;

@@ -6,6 +6,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdint.h>
 #include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,6 +18,8 @@ static void (*get_stats)(int *, int *, int *);
 static void (*use_real_fds)(void);
 static void (*get_fd_stats)(int *, int *);
 static void (*loader_stats)(int *, int *, int *, int *);
+static void (*transport_setup)(const int *, int, int, int, int);
+static void (*transport_stats)(int *, int *, int64_t *);
 static int assertions, failures;
 static int fw_ok, fw_bad, sco_ok, sco_bad, lpm_ok, lpm_bad;
 static int audio_ok, audio_bad, epilog_ok, epilog_bad, xmit_calls;
@@ -249,6 +252,65 @@ static void direct_without_factory_init(void) {
   driver_counts(0, 0, -12345);
   loader_counts(1, 1, 1);
 }
+static void recovery_case(const int *errors, int count, int slow_open,
+                          int slow_ms, int interrupt, int expected_opens,
+                          int expected_waits, int64_t expected_ms, int success,
+                          int factory) {
+  CHECK(setenv("Z1_TEST_BT_TRANSPORT", factory ? "" : "direct", 1) == 0);
+  set_enable(-EIO);
+  transport_setup(errors, count, slow_open, slow_ms, interrupt);
+  CHECK(vi->init(&callbacks, address) == 0);
+  int fds[CH_MAX] = {0};
+  int fw_before = fw_ok + fw_bad;
+  CHECK(vi->op(BT_VND_OP_USERIAL_OPEN, fds) == success);
+  int opens, waits;
+  int64_t elapsed;
+  transport_stats(&opens, &waits, &elapsed);
+  CHECK(opens == expected_opens);
+  CHECK(waits == expected_waits);
+  CHECK(elapsed == expected_ms);
+  int fd = fds[0];
+  if (success) {
+    CHECK(fd >= 0 && fcntl(fd, F_GETFD) >= 0);
+    channels(fds, fd);
+    CHECK(vi->op(BT_VND_OP_FW_CFG, NULL) == 0);
+  } else {
+    channels(fds, -1);
+    CHECK(vi->op(BT_VND_OP_FW_CFG, NULL) == -ENODEV);
+  }
+  CHECK(fw_ok + fw_bad == fw_before + 1);
+  CHECK(vi->op(BT_VND_OP_USERIAL_CLOSE, NULL) == 0);
+  int off = BT_VND_PWR_OFF;
+  CHECK(vi->op(BT_VND_OP_POWER_CTRL, &off) == 0);
+  vi->cleanup(); vi->cleanup();
+  if (success) {
+    errno = 0;
+    CHECK(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
+  }
+}
+static void recovery_matrix(void) {
+  const int transient[] = {ENODEV, EBUSY, EAGAIN, EIO};
+  /* Both factory failure and direct-only selection use exactly one policy. */
+  for (int factory = 0; factory <= 1; ++factory) {
+    recovery_case(NULL, 0, 0, 0, 0, 1, 0, 0, 1, factory);
+    for (int i = 0; i < 4; ++i)
+      recovery_case(&transient[i], 1, 0, 0, 0, 2, 1, 250, 1, factory);
+    const int mixed[] = {ENODEV, EBUSY, EAGAIN};
+    recovery_case(mixed, 3, 0, 0, 0, 4, 3, 750, 1, factory);
+    const int exhausted[] = {EIO, EAGAIN, EBUSY, ENODEV};
+    recovery_case(exhausted, 4, 0, 0, 0, 4, 3, 750, 0, factory);
+    const int permanent[] = {EACCES};
+    recovery_case(permanent, 1, 0, 0, 0, 1, 0, 0, 0, factory);
+    /* A blocking retry consumes the budget; never stack another long open. */
+    recovery_case(exhausted, 4, 2, 20000, 0, 2, 1, 20250, 0, factory);
+    /* A signal/scheduler stall cannot turn nanosleep retries into dead wait. */
+    recovery_case(exhausted, 4, 0, 0, 1, 1, 1, 1001, 0, factory);
+  }
+  int en, dis, last;
+  get_stats(&en, &dis, &last);
+  CHECK(en == 10 && dis == 0 && last == -12345);
+  loader_counts(20, 20, 20);
+}
 static void fd_counts(int owned, int closed) {
   int actual_owned, actual_closed;
   get_fd_stats(&actual_owned, &actual_closed);
@@ -383,6 +445,8 @@ int main(int argc, char **argv) {
   if (!vendor) { fprintf(stderr, "vendor: %s\n", dlerror()); return 2; }
   vi = symbol(vendor, "BLUETOOTH_VENDOR_LIB_INTERFACE");
   loader_stats = symbol(vendor, "test_loader_stats");
+  transport_setup = symbol(vendor, "test_transport_setup");
+  transport_stats = symbol(vendor, "test_transport_stats");
   CHECK(vi->size == sizeof(*vi));
   void *mock = NULL;
   const char *test = argv[2];
@@ -396,6 +460,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(test, "fd-zero")) zero_fd();
     else if (!strcmp(test, "close-retry")) { close_failure(); cleanup_failure(); }
     else if (!strcmp(test, "direct-fallback")) direct_fallback();
+    else if (!strcmp(test, "recovery-matrix")) recovery_matrix();
     else if (!strcmp(test, "unready-nvram") || !strcmp(test, "force-direct-ready"))
       direct_without_factory_init();
     else if (!strcmp(test, "cleanup-disable-failure")) cleanup_failure();

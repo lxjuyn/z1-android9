@@ -82,7 +82,7 @@ metadata = {'built_at': datetime.datetime.now().astimezone().isoformat(),
             'host_regressions': f'{host_case_count} cases passed',
             'board_validated': False,
             'known_limitations': ['cleanup failure retention is tested; persistent factory failure or unloading the adapter may still prevent recovery',
-                                  'the first WMT function-on can time out; direct H4 waits two seconds for whole-chip reset recovery',
+                                  'direct H4 transient recovery is limited to four opens, 250ms retry intervals and a 1s monotonic recovery budget; a synchronous kernel open itself can exceed that budget',
                                   'the controller rejects extended-feature pages 2 and 3 with status 0x30; the Android parser requires the committed tolerance patch',
                                   'controller identity, scan, pairing, reconnect, coexistence, and audio remain board-test items']}
 (a/'build_metadata.json').write_text(json.dumps(metadata, indent=2)+'\n')

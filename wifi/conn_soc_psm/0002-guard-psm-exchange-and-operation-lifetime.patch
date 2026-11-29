@@ -1,0 +1,378 @@
+--- a/conn_soc/core/wmt_lib.c
++++ b/conn_soc/core/wmt_lib.c
+@@ -38,0 +39 @@
++#include <linux/workqueue.h>
+@@ -97,0 +99 @@
++static DEFINE_SPINLOCK(gCurrentOpLock);
+@@ -158,0 +161,5 @@
++static bool gPsStopping;
++/* Queue ownership outlives a caller timeout or a reset's early signal. */
++static unsigned int gPsPendingOps;
++static void wmt_lib_ps_resume_work(struct work_struct *work);
++static DECLARE_WORK(gPsResumeWork, wmt_lib_ps_resume_work);
+@@ -175,0 +183,6 @@
++	/* An expired caller must not wait behind its own still-running wmtd op. */
++	if (gPsStopping || gPsPendingOps) {
++		mutex_unlock(&gPsPolicyLock);
++		wmt_lib_psm_lock_release();
++		return -EBUSY;
++	}
+@@ -197,0 +211,38 @@
++}
++
++/* A reset result wins over a later successful hardware completion. */
++static void wmt_lib_op_signal(P_OSAL_OP pOp, INT32 result, bool cancelled)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&gCurrentOpLock, flags);
++	pOp->wmt_cancelled |= cancelled;
++	osal_op_raise_signal(pOp, pOp->wmt_cancelled ? -ECANCELED : result);
++	spin_unlock_irqrestore(&gCurrentOpLock, flags);
++}
++
++/* The last queue/caller reference alone may recycle an operation. */
++static void wmt_lib_op_put(P_OSAL_OP pOp)
++{
++	if (atomic_dec_and_test(&pOp->wmt_refs))
++		wmt_lib_put_op(&gDevWmt.rFreeOpQ, pOp);
++}
++
++static void wmt_lib_op_worker_done(P_OSAL_OP pOp)
++{
++#if CFG_WMT_PS_SUPPORT
++	if (pOp->wmt_psm_guard) {
++		mutex_lock(&gPsPolicyLock);
++		pOp->wmt_psm_guard = false;
++		if (WARN_ON(!gPsPendingOps)) {
++			mutex_unlock(&gPsPolicyLock);
++		} else {
++			--gPsPendingOps;
++			/* Never run synchronous STP wakeup on wmtd itself. */
++			if (!gPsStopping && !gPsOpBusy && !gPsPendingOps)
++				schedule_work(&gPsResumeWork);
++			mutex_unlock(&gPsPolicyLock);
++		}
++	}
++#endif
++	wmt_lib_op_put(pOp);
+@@ -330,0 +382 @@
++	P_OSAL_OP pOp;
+@@ -337,0 +390,7 @@
++	/* Stop deferred wake producers while wmtd can still answer a wake. */
++#if CFG_WMT_PS_SUPPORT
++	mutex_lock(&gPsPolicyLock);
++	gPsStopping = true;
++	mutex_unlock(&gPsPolicyLock);
++	cancel_work_sync(&gPsResumeWork);
++#endif
+@@ -344,0 +404,9 @@
++	/* Return queue-owned references abandoned by the stopped worker. */
++	while (!RB_EMPTY(&pDevWmt->rActiveOpQ)) {
++		pOp = wmt_lib_get_op(&pDevWmt->rActiveOpQ);
++		if (!pOp)
++			break;
++		if (osal_op_is_wait_for_signal(pOp))
++			wmt_lib_op_signal(pOp, -1, true);
++		wmt_lib_op_worker_done(pOp);
++	}
+@@ -496 +564 @@
+-		if (!gPsOpBusy)
++		if (!gPsOpBusy && !gPsPendingOps)
+@@ -501 +569 @@
+-		if (!gPsOpBusy)
++		if (!gPsOpBusy && !gPsPendingOps)
+@@ -512 +580 @@
+-	if (gPsOpBusy)
++	if (gPsOpBusy || gPsPendingOps)
+@@ -516,0 +585,7 @@
++static void wmt_lib_ps_resume_work(struct work_struct *work)
++{
++	guard(mutex)(&gPsPolicyLock);
++	if (!gPsOpBusy && !gPsPendingOps)
++		wmt_lib_ps_enable_locked();
++}
++
+@@ -518,0 +594,2 @@
++	if (gPsStopping || gPsOpBusy || gPsPendingOps)
++		return 0;
+@@ -543,0 +621 @@
++	INT32 ret = 0;
+@@ -549,5 +627,5 @@
+-		/* an op in flight already holds the monitor off */
+-		if (!gPsOpBusy)
+-			mtk_wcn_stp_psm_disable();
+-	}
+-	return 0;
++		if (!gPsOpBusy && !gPsPendingOps)
++			ret = mtk_wcn_stp_psm_disable();
++		/* Callers historically release unconditionally, even after failure. */
++	}
++	return ret;
+@@ -572 +650 @@
+-		if (!gPsOpBusy)
++		if (!gPsOpBusy && !gPsPendingOps)
+@@ -584 +662 @@
+-	if (gPsOpBusy)
++	if (gPsOpBusy || gPsPendingOps)
+@@ -591,4 +669,2 @@
+-	if (gPsEnable)
+-		return mtk_wcn_stp_psm_disable();
+-
+-	return 0;
++	/* Policy off does not prove that an earlier sleep has completed. */
++	return mtk_wcn_stp_psm_disable();
+@@ -1033,8 +1109,7 @@
+-		if (osal_op_is_wait_for_signal(pOp)) {
+-			osal_op_raise_signal(pOp, iResult);
+-		} else {
+-			/* put Op back to freeQ */
+-			wmt_lib_put_op(&pWmtDev->rFreeOpQ, pOp);
+-		}
+-
+-		if (WMT_OPID_EXIT == pOp->op.opId) {
++		if (osal_op_is_wait_for_signal(pOp))
++			wmt_lib_op_signal(pOp, iResult, false);
++
++		/* Cache exit before dropping ownership: pOp may be reused. */
++		iResult = (WMT_OPID_EXIT == pOp->op.opId);
++		wmt_lib_op_worker_done(pOp);
++		if (iResult) {
+@@ -1134 +1209 @@
+-	if (pOp)
++	if (pOp) {
+@@ -1135,0 +1211,4 @@
++		atomic_set(&pOp->wmt_refs, 1);
++		pOp->wmt_psm_guard = false;
++		pOp->wmt_cancelled = false;
++	}
+@@ -1142,13 +1221,29 @@
+-	MTK_WCN_BOOL bRet = MTK_WCN_BOOL_FALSE;
+-	MTK_WCN_BOOL bCleanup = MTK_WCN_BOOL_FALSE;
+-	P_OSAL_SIGNAL pSignal = NULL;
+-	long waitRet = -1;
+-	P_OSAL_THREAD pThread;
+-
+-	osal_assert(pWmtDev);
+-	osal_assert(pOp);
+-
+-	do {
+-		if (!pWmtDev || !pOp) {
+-			WMT_ERR_FUNC("pWmtDev(0x%p), pOp(0x%p)\n", pWmtDev, pOp);
+-			break;
++	MTK_WCN_BOOL result = MTK_WCN_BOOL_FALSE;
++	long waitRet;
++	bool synchronous;
++
++	if (!pOp)
++		return MTK_WCN_BOOL_FALSE;
++#if CFG_WMT_PS_SUPPORT
++	if (READ_ONCE(gPsStopping))
++		goto out;
++#endif
++	if ((0 != mtk_wcn_stp_coredump_start_get()) &&
++	    pOp->op.opId != WMT_OPID_HW_RST &&
++	    pOp->op.opId != WMT_OPID_SW_RST &&
++	    pOp->op.opId != WMT_OPID_GPIO_STATE)
++		goto out;
++
++	synchronous = pOp->signal.timeoutValue != 0;
++	pOp->result = -9;
++	if (synchronous)
++		osal_signal_init(&pOp->signal);
++#if CFG_WMT_PS_SUPPORT
++	/* PWR_SV must enqueue without this lock: disable holds it while waking. */
++	if (pOp->op.opId == WMT_OPID_FUNC_ON || pOp->op.opId == WMT_OPID_FUNC_OFF) {
++		mutex_lock(&gPsPolicyLock);
++		/* Public function-control must have completed a synchronous wake. */
++		if (!gPsOpBusy) {
++			mutex_unlock(&gPsPolicyLock);
++			WMT_ERR_FUNC("unguarded function-control rejected\n");
++			goto out;
+@@ -1156,62 +1251,23 @@
+-		if ((0 != mtk_wcn_stp_coredump_start_get()) &&
+-		    (WMT_OPID_HW_RST != pOp->op.opId) &&
+-		    (WMT_OPID_SW_RST != pOp->op.opId) && (WMT_OPID_GPIO_STATE != pOp->op.opId)) {
+-			bCleanup = MTK_WCN_BOOL_TRUE;
+-			WMT_WARN_FUNC("block tx flag is set\n");
+-			break;
+-		}
+-		pSignal = &pOp->signal;
+-/* pOp->u4WaitMs = u4WaitMs; */
+-		if (pSignal->timeoutValue) {
+-			pOp->result = -9;
+-			osal_signal_init(pSignal);
+-		}
+-
+-		/* put to active Q */
+-		bRet = wmt_lib_put_op(&pWmtDev->rActiveOpQ, pOp);
+-		if (MTK_WCN_BOOL_FALSE == bRet) {
+-			WMT_WARN_FUNC("put to active queue fail\n");
+-			bCleanup = MTK_WCN_BOOL_TRUE;
+-			break;
+-		}
+-
+-		/* wake up wmtd */
+-		/* wake_up_interruptible(&pWmtDev->rWmtdWq); */
+-		osal_trigger_event(&pWmtDev->rWmtdWq);
+-
+-		if (0 == pSignal->timeoutValue) {
+-			bRet = MTK_WCN_BOOL_TRUE;
+-			/* clean it in wmtd */
+-			break;
+-		}
+-		/* wait result, clean it here */
+-		bCleanup = MTK_WCN_BOOL_TRUE;
+-
+-		/* check result */
+-		/* wait_ret = wait_for_completion_interruptible_timeout(&pOp->comp, msecs_to_jiffies(u4WaitMs)); */
+-		/* wait_ret = wait_for_completion_timeout(&pOp->comp, msecs_to_jiffies(u4WaitMs)); */
+-		waitRet = osal_wait_for_signal_timeout(pSignal);
+-		WMT_DBG_FUNC("osal_wait_for_signal_timeout:%ld\n", waitRet);
+-
+-		/* if (unlikely(!wait_ret)) { */
+-		if (0 == waitRet) {
+-			pThread = &gDevWmt.thread;
+-			WMT_ERR_FUNC
+-				("wait completion timeout, opId(%d), show wmtd_thread stack!\n", pOp->op.opId);
+-			/* TODO: how to handle it? retry? */
+-			wcn_wmtd_timeout_collect_ftrace();	/* trigger collect SYS_FTRACE */
+-			osal_thread_show_stack(pThread);
+-		} else {
+-			if (pOp->result)
+-				WMT_WARN_FUNC("opId(%d) result:%d\n", pOp->op.opId, pOp->result);
+-		}
+-		/* op completes, check result */
+-		bRet = (pOp->result) ? MTK_WCN_BOOL_FALSE : MTK_WCN_BOOL_TRUE;
+-	} while (0);
+-
+-	if (bCleanup) {
+-		/* put Op back to freeQ */
+-		wmt_lib_put_op(&pWmtDev->rFreeOpQ, pOp);
+-	}
+-
+-	return bRet;
++		pOp->wmt_psm_guard = true;
++		++gPsPendingOps;
++		mutex_unlock(&gPsPolicyLock);
++	}
++#endif
++	atomic_inc(&pOp->wmt_refs); /* active queue / wmtd reference */
++	if (!wmt_lib_put_op(&pWmtDev->rActiveOpQ, pOp)) {
++		wmt_lib_op_worker_done(pOp);
++		goto out;
++	}
++	osal_trigger_event(&pWmtDev->rWmtdWq);
++	if (!synchronous) {
++		result = MTK_WCN_BOOL_TRUE;
++		goto out;
++	}
++	waitRet = osal_wait_for_signal_timeout(&pOp->signal);
++	if (waitRet > 0)
++		result = pOp->result == 0 ? MTK_WCN_BOOL_TRUE : MTK_WCN_BOOL_FALSE;
++	else
++		WMT_ERR_FUNC("operation wait expired/interrupted; wmtd retains ownership\n");
++out:
++	wmt_lib_op_put(pOp);
++	return result;
+@@ -1608,3 +1664,2 @@
+-				osal_op_raise_signal(pOp, -1);
+-			else
+-				wmt_lib_put_op(&pDevWmt->rFreeOpQ, pOp);
++				wmt_lib_op_signal(pOp, -1, true);
++			wmt_lib_op_worker_done(pOp);
+@@ -1786,0 +1842 @@
++			wmt_lib_op_put(pOp);
+@@ -1788,0 +1845,2 @@
++		if (pOp)
++			wmt_lib_op_put(pOp);
+@@ -1808 +1866,3 @@
+-		osal_op_raise_signal(pOp, -1);
++		wmt_lib_op_signal(pOp, -1, true);
++	if (pOp)
++		wmt_lib_op_put(pOp);
+@@ -1937,9 +1997,11 @@
+-	if (pWmtDev) {
+-		pWmtDev->pCurOP = pOp;
+-		WMT_DBG_FUNC("pOp=0x%p\n", pOp);
+-		return 0;
+-	}
+-	WMT_ERR_FUNC("Invalid pointer\n");
+-	return -1;
+-}
+-
++	unsigned long flags;
++
++	if (!pWmtDev)
++		return -EINVAL;
++	spin_lock_irqsave(&gCurrentOpLock, flags);
++	pWmtDev->pCurOP = pOp;
++	spin_unlock_irqrestore(&gCurrentOpLock, flags);
++	return 0;
++}
++
++/* Returns a reference; the two reset callers must wmt_lib_op_put() it. */
+@@ -1948,5 +2010,11 @@
+-	if (pWmtDev)
+-		return pWmtDev->pCurOP;
+-
+-	WMT_ERR_FUNC("Invalid pointer\n");
+-	return NULL;
++	P_OSAL_OP pOp;
++	unsigned long flags;
++
++	if (!pWmtDev)
++		return NULL;
++	spin_lock_irqsave(&gCurrentOpLock, flags);
++	pOp = pWmtDev->pCurOP;
++	if (pOp)
++		atomic_inc(&pOp->wmt_refs);
++	spin_unlock_irqrestore(&gCurrentOpLock, flags);
++	return pOp;
+--- a/conn_soc/core/wmt_core.c
++++ b/conn_soc/core/wmt_core.c
+@@ -149,0 +150,3 @@
++/* Failed sleep ACK leaves physical state unknown until wake/reset confirms it. */
++static atomic_t gPsmExchangeFailed = ATOMIC_INIT(0);
++
+@@ -386,0 +390,5 @@
++	if (atomic_read(&gPsmExchangeFailed)) {
++		WMT_ERR_FUNC("function-control blocked after unconfirmed PSM exchange\n");
++		return -EIO;
++	}
++
+@@ -409 +417 @@
+-		if (iRet) {
++		if (iRet || u4WrittenSize != u4WmtCmdPduLen) {
+@@ -415 +423 @@
+-		if (iRet) {
++		if (iRet || u4ReadSize != u4WmtEventPduLen) {
+@@ -717,0 +726,2 @@
++	if (!iRet)
++		atomic_set(&gPsmExchangeFailed, 0);
+@@ -1191,0 +1202 @@
++	bool exchange_ok = false;
+@@ -1264,0 +1276 @@
++			exchange_ok = true;
+@@ -1326,0 +1339 @@
++			exchange_ok = true;
+@@ -1383,0 +1397 @@
++			exchange_ok = true;
+@@ -1386,0 +1401 @@
++	atomic_set(&gPsmExchangeFailed, !exchange_ok);
+@@ -1393 +1408,2 @@
+-			psm_cb(pWmtOp->au4OpData[0]);
++			/* A failed wake must never manufacture ACT in STP. */
++			psm_cb(exchange_ok ? pWmtOp->au4OpData[0] : ROLL_BACK);
+@@ -1400 +1416 @@
+-	return ret;
++	return exchange_ok ? 0 : -EIO;
+--- a/conn_soc/linux/include/osal.h
++++ b/conn_soc/linux/include/osal.h
+@@ -25,0 +26 @@
++#include <linux/atomic.h>
+@@ -182,0 +184,4 @@
++	/* WMT queue/caller ownership; unused by the STP/BTM queues. */
++	atomic_t wmt_refs;
++	bool wmt_psm_guard;
++	bool wmt_cancelled;

@@ -1,0 +1,18 @@
+{
+  "status": "standalone-companion-patches",
+  "entries": [
+    {
+      "file": "hardware/interfaces/bluetooth/1.0/default/bluetooth_hci.cc",
+      "patch": "z1_bluetooth_close_guard__bluetooth_hci.cc.patch",
+      "base_sha256": "32d9c8181f1f47336f0cff25fb83b8d88ba8b29f24952578367101f3330e9adf",
+      "result_sha256": "b72ad4bccc5a8afc3f133f493c85b8afaee1ec830333838672a4e402591a1b69"
+    },
+    {
+      "file": "hardware/interfaces/bluetooth/1.0/default/vendor_interface.cc",
+      "patch": "z1_bluetooth_close_guard__vendor_interface.cc.patch",
+      "base_sha256": "714fd6bb96e6931d5767e9799e463c2bed56da18f17ef458d6feda94c36cd320",
+      "result_sha256": "4cefdcab7e1e64bb5d82fa9e64e4f0e90f1f5ca535ad2bcbf36292cf7a31429b"
+    }
+  ],
+  "provenance": "bluetooth_hci.cc: LineageOS lineage-16.0 raw source fetched 2026-11-29; vendor_interface.cc: audited local ref matching main manifest base. Apply alongside existing vendor_interface BD_ADDR patch; do not replace that patch. Full HAL rebuild not run."
+}

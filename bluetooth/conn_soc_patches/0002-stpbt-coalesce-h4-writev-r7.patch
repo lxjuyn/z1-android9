@@ -1,0 +1,20 @@
+--- a/conn_soc/linux/pub/stp_chrdev_bt.c
++++ b/conn_soc/linux/pub/stp_chrdev_bt.c
+@@ -19,0 +20 @@
++#include <linux/uio.h>
+@@ -568,2 +569,4 @@
+-ssize_t BT_write(struct file *filp, const char __user *buf, size_t count, loff_t *f_pos)
+-{
++/* H4 packet type and payload must enter STP as one packet. */
++static ssize_t BT_write_iter(struct kiocb *iocb, struct iov_iter *from)
++{
++	size_t count = iov_iter_count(from);
+@@ -576 +579 @@
+-	BT_DBG_FUNC("%s: count %zd pos %lld\n", __func__, count, *f_pos);
++	BT_DBG_FUNC("%s: count %zd pos %lld\n", __func__, count, iocb->ki_pos);
+@@ -609 +612 @@
+-		if (copy_from_user(&o_buf[0], &buf[0], write_size)) {
++		if (!copy_from_iter_full(o_buf, write_size, from)) {
+@@ -836 +839 @@
+-	.write = BT_write,
++	.write_iter = BT_write_iter,

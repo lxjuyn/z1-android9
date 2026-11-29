@@ -65,6 +65,10 @@ int main(void) {
             input=source, text=True, check=True,
         )
         subprocess.run([test], check=True)
+    from test_wmt_lifetime import run
+    run(root.parent)
+    from test_wmt_exchange import run as run_exchange
+    run_exchange(root.parent)
     print("WMT nested power-on, standalone startup, reset and no-PSM policy checks passed.")
 
 

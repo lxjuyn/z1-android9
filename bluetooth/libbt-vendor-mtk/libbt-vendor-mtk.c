@@ -33,9 +33,10 @@
 #define Z1_BT_DEVICE_PATH "/dev/stpbt"
 #endif
 
-#ifndef Z1_BT_DIRECT_OPEN_DELAY_MS
-#define Z1_BT_DIRECT_OPEN_DELAY_MS 2000
-#endif
+/* Leave most of Android's roughly four-second BLE startup window for HCI. */
+#define Z1_BT_DIRECT_RETRY_MS 250
+#define Z1_BT_DIRECT_MAX_ATTEMPTS 4
+#define Z1_BT_DIRECT_RECOVERY_MS 1000
 
 /* Z1 factory libbluetoothdrv.so mtk_bt_enable (0x778) takes no inputs. */
 typedef int (*mtk_bt_enable_fn)(void);
@@ -55,21 +56,10 @@ enum hci_fd_owner {
 
 static enum hci_fd_owner hci_fd_owner;
 
-static void wait_for_wmt_reset_to_settle(void) {
-  struct timespec delay = {
-      .tv_sec = Z1_BT_DIRECT_OPEN_DELAY_MS / 1000,
-      .tv_nsec = (Z1_BT_DIRECT_OPEN_DELAY_MS % 1000) * 1000000L,
-  };
-
-  /*
-   * A failed stpbt open can be followed by a WMT whole-chip reset. The reset
-   * completed in under one second on the board; two seconds keeps the fallback
-   * clear of that callback without delaying a direct path that opens normally.
-   */
-  ALOGW("waiting %d ms for WMT reset before direct H4",
-        Z1_BT_DIRECT_OPEN_DELAY_MS);
-  while (nanosleep(&delay, &delay) < 0 && errno == EINTR) {
-  }
+static int64_t monotonic_ms(void) {
+  struct timespec now;
+  if (clock_gettime(CLOCK_MONOTONIC, &now) < 0) return -1;
+  return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
 
 static void clear_driver(void) {
@@ -154,6 +144,39 @@ static int open_direct_h4(void) {
   return fd;
 }
 
+static int open_direct_h4_with_recovery(void) {
+  int fd = open_direct_h4();
+  int64_t start = monotonic_ms();
+
+  /*
+   * BT_open may fail while WMT resets after function-on failure. Retry only
+   * transient transport errors, without a blind two-second delay on success.
+   * The deadline includes subsequent open() calls and interrupted sleeps.
+   * stpbt's synchronous kernel open can itself block past this deadline; the
+   * vendor library cannot cancel it. Never stack further retries after that.
+   */
+  for (int attempt = 1; fd < 0 && attempt < Z1_BT_DIRECT_MAX_ATTEMPTS;
+       ++attempt) {
+    if (fd != -ENODEV && fd != -EBUSY && fd != -EAGAIN && fd != -EIO) break;
+    int64_t now = monotonic_ms();
+    if (start < 0 || now < 0 || now - start >= Z1_BT_DIRECT_RECOVERY_MS) break;
+    int64_t remaining = Z1_BT_DIRECT_RECOVERY_MS - (now - start);
+    int delay_ms = remaining < Z1_BT_DIRECT_RETRY_MS
+                       ? (int)remaining : Z1_BT_DIRECT_RETRY_MS;
+    struct timespec delay = {.tv_sec = 0, .tv_nsec = delay_ms * 1000000L};
+    ALOGW("direct H4 transient error %d; recovery attempt %d/%d", fd,
+          attempt + 1, Z1_BT_DIRECT_MAX_ATTEMPTS);
+    while (nanosleep(&delay, &delay) < 0 && errno == EINTR) {
+      now = monotonic_ms();
+      if (now < 0 || now - start >= Z1_BT_DIRECT_RECOVERY_MS) return fd;
+    }
+    now = monotonic_ms();
+    if (now < 0 || now - start >= Z1_BT_DIRECT_RECOVERY_MS) break;
+    fd = open_direct_h4();
+  }
+  return fd;
+}
+
 static int z1_bt_userial_open(void *param) {
   int *fd_array = (int *)param;
   int fd;
@@ -179,8 +202,7 @@ static int z1_bt_userial_open(void *param) {
       hci_fd_owner = HCI_FD_FACTORY;
     } else {
       ALOGW("factory Bluetooth initialization failed (fd=%d); trying direct H4", fd);
-      wait_for_wmt_reset_to_settle();
-      fd = open_direct_h4();
+      fd = open_direct_h4_with_recovery();
     }
   } else {
     if (force_direct) {
@@ -188,12 +210,7 @@ static int z1_bt_userial_open(void *param) {
     } else {
       ALOGW("factory Bluetooth NVRAM unavailable; trying direct H4");
     }
-    fd = open_direct_h4();
-    /* BT_open() returns ENODEV when WMT function-on fails or STP is not ready. */
-    if (fd == -ENODEV) {
-      wait_for_wmt_reset_to_settle();
-      fd = open_direct_h4();
-    }
+    fd = open_direct_h4_with_recovery();
   }
   if (fd < 0) return 0;
   if (hci_fd_owner == HCI_FD_NONE) hci_fd_owner = HCI_FD_DIRECT;
