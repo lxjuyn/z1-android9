@@ -1,0 +1,315 @@
+{
+  "status": "OFFLINE_VERIFIED_NOT_DEPLOYED",
+  "date": "2026-12-01",
+  "device_actions_this_round": false,
+  "system_image_created_or_written": false,
+  "kernel_source_head": "4070f949868d173fe4f25e24c5b567f2d0c8fb4f",
+  "android_code_head": "2597fae6163fd794084b181a890bd36756e5c499",
+  "base_kernel_commit": "4e88ac1a44be3539e34c480d93d9e91b8fa53f12",
+  "last_confirmed_board_boot_sha256": "eee33a8babca3b24035cd42fe07c3d0a0be370d97370fd4c4415e43e7af2d268",
+  "system_base_sha256": "6033cd5419d2d5ebd038118b7b6067f8889b3ba508efdfd1e16abf53e8ae5d22",
+  "boot_candidates": [
+    {
+      "status": "HOST_VERIFIED_NOT_FLASHED",
+      "experiment": "Exact previously flashed #178 boot; preserves known unresolved bugs",
+      "base_boot_sha256": "eee33a8babca3b24035cd42fe07c3d0a0be370d97370fd4c4415e43e7af2d268",
+      "boot_sha256": "eee33a8babca3b24035cd42fe07c3d0a0be370d97370fd4c4415e43e7af2d268",
+      "boot_bytes": 6207488,
+      "partition_limit_bytes": 6291456,
+      "headroom_bytes": 83968,
+      "zimage_sha256": "a349c3dde4685ec58d17f96982cbe7c96e0af08db2b5fec472b6ccbad0c3e952",
+      "dtb_sha256": "b442ecc61d48835b0c74d3cb2102f95e735836009258f929fdda69c2d4113a3c",
+      "rootfs_sha256": "d61bde1147fe3007c2a2104591e113e6854168a2294abac617fedf2e07afa377",
+      "initrd_start": "0x84100000",
+      "initrd_end": "0x842c62f9",
+      "dtb_changed_properties": [],
+      "cpio_changed_records": [],
+      "replacement_hashes": {},
+      "system_image_written": false,
+      "board_tested": false,
+      "two_builds_byte_identical": true,
+      "builder_sha256": "0d9c5313b0e6bfca87681ae0e791e829c0b4f81e12aaa766007a057ec63948cd",
+      "helper_sha256": "5da0acc70791a6007bb2855ec670187cf23b0c7dda25c584a84caf5d49a5c244",
+      "directory": "packages/00_shipped_control",
+      "rollback_sha256": "eee33a8babca3b24035cd42fe07c3d0a0be370d97370fd4c4415e43e7af2d268"
+    },
+    {
+      "status": "HOST_VERIFIED_NOT_FLASHED",
+      "experiment": "Rebuilt baseline 4e88ac1a4, same config; #179 build metadata",
+      "base_boot_sha256": "eee33a8babca3b24035cd42fe07c3d0a0be370d97370fd4c4415e43e7af2d268",
+      "boot_sha256": "35c4d2cd0fc67121160247eb9aa94b04959b9f4887bb9c60d38e1247337817bb",
+      "boot_bytes": 6203392,
+      "partition_limit_bytes": 6291456,
+      "headroom_bytes": 88064,
+      "zimage_sha256": "ea68d473bbbe962b9c0db2c969c64d40239663a4679d7e0c491e9df4fb01dc1c",
+      "dtb_sha256": "b442ecc61d48835b0c74d3cb2102f95e735836009258f929fdda69c2d4113a3c",
+      "rootfs_sha256": "d61bde1147fe3007c2a2104591e113e6854168a2294abac617fedf2e07afa377",
+      "initrd_start": "0x84100000",
+      "initrd_end": "0x842c62f9",
+      "dtb_changed_properties": [],
+      "cpio_changed_records": [],
+      "replacement_hashes": {},
+      "system_image_written": false,
+      "board_tested": false,
+      "two_builds_byte_identical": true,
+      "builder_sha256": "0d9c5313b0e6bfca87681ae0e791e829c0b4f81e12aaa766007a057ec63948cd",
+      "helper_sha256": "5da0acc70791a6007bb2855ec670187cf23b0c7dda25c584a84caf5d49a5c244",
+      "directory": "packages/01_rebuilt_control",
+      "rollback_sha256": "eee33a8babca3b24035cd42fe07c3d0a0be370d97370fd4c4415e43e7af2d268"
+    },
+    {
+      "status": "HOST_VERIFIED_NOT_FLASHED",
+      "experiment": "RTC epoch and seven-bit FG field only on rebuilt control",
+      "base_boot_sha256": "eee33a8babca3b24035cd42fe07c3d0a0be370d97370fd4c4415e43e7af2d268",
+      "boot_sha256": "dd2ba8f9ba9885b2a5c738a4ba014d57da7c090412d5b733eab5a02396065ed9",
+      "boot_bytes": 6207488,
+      "partition_limit_bytes": 6291456,
+      "headroom_bytes": 83968,
+      "zimage_sha256": "fa6b176b1146a6b4ff38343de837db4f786550b3137c46b999e93a87129b3baa",
+      "dtb_sha256": "b442ecc61d48835b0c74d3cb2102f95e735836009258f929fdda69c2d4113a3c",
+      "rootfs_sha256": "d61bde1147fe3007c2a2104591e113e6854168a2294abac617fedf2e07afa377",
+      "initrd_start": "0x84100000",
+      "initrd_end": "0x842c62f9",
+      "dtb_changed_properties": [],
+      "cpio_changed_records": [],
+      "replacement_hashes": {},
+      "system_image_written": false,
+      "board_tested": false,
+      "two_builds_byte_identical": true,
+      "builder_sha256": "0d9c5313b0e6bfca87681ae0e791e829c0b4f81e12aaa766007a057ec63948cd",
+      "helper_sha256": "5da0acc70791a6007bb2855ec670187cf23b0c7dda25c584a84caf5d49a5c244",
+      "directory": "packages/02_rtc",
+      "rollback_sha256": "eee33a8babca3b24035cd42fe07c3d0a0be370d97370fd4c4415e43e7af2d268"
+    },
+    {
+      "status": "HOST_VERIFIED_NOT_FLASHED",
+      "experiment": "MT6572 efuse validity, ABB index and invalid raw only on rebuilt control",
+      "base_boot_sha256": "eee33a8babca3b24035cd42fe07c3d0a0be370d97370fd4c4415e43e7af2d268",
+      "boot_sha256": "760a6eb99359b9582d35d1c9313acb0ecfc0c5e2468771cb769cafed528a362d",
+      "boot_bytes": 6207488,
+      "partition_limit_bytes": 6291456,
+      "headroom_bytes": 83968,
+      "zimage_sha256": "85de36000d83c0d8d268e6b327c78d4cd762c84e7665a6e43de3faa4c4541f2e",
+      "dtb_sha256": "b442ecc61d48835b0c74d3cb2102f95e735836009258f929fdda69c2d4113a3c",
+      "rootfs_sha256": "d61bde1147fe3007c2a2104591e113e6854168a2294abac617fedf2e07afa377",
+      "initrd_start": "0x84100000",
+      "initrd_end": "0x842c62f9",
+      "dtb_changed_properties": [],
+      "cpio_changed_records": [],
+      "replacement_hashes": {},
+      "system_image_written": false,
+      "board_tested": false,
+      "two_builds_byte_identical": true,
+      "builder_sha256": "0d9c5313b0e6bfca87681ae0e791e829c0b4f81e12aaa766007a057ec63948cd",
+      "helper_sha256": "5da0acc70791a6007bb2855ec670187cf23b0c7dda25c584a84caf5d49a5c244",
+      "directory": "packages/03_thermal",
+      "rollback_sha256": "eee33a8babca3b24035cd42fe07c3d0a0be370d97370fd4c4415e43e7af2d268"
+    },
+    {
+      "status": "HOST_VERIFIED_NOT_FLASHED",
+      "experiment": "RTC and thermal fixes together; original #178 ramdisk and DTB",
+      "base_boot_sha256": "eee33a8babca3b24035cd42fe07c3d0a0be370d97370fd4c4415e43e7af2d268",
+      "boot_sha256": "014f8ffb16a8117f757685975da80937e79492db8ecdb0e0dc8704983a6216a4",
+      "boot_bytes": 6207488,
+      "partition_limit_bytes": 6291456,
+      "headroom_bytes": 83968,
+      "zimage_sha256": "59d87ee3c76c87059111a43dba735b02943c9ad9243d1833f1b3fd21078386b3",
+      "dtb_sha256": "b442ecc61d48835b0c74d3cb2102f95e735836009258f929fdda69c2d4113a3c",
+      "rootfs_sha256": "d61bde1147fe3007c2a2104591e113e6854168a2294abac617fedf2e07afa377",
+      "initrd_start": "0x84100000",
+      "initrd_end": "0x842c62f9",
+      "dtb_changed_properties": [],
+      "cpio_changed_records": [],
+      "replacement_hashes": {},
+      "system_image_written": false,
+      "board_tested": false,
+      "two_builds_byte_identical": true,
+      "builder_sha256": "0d9c5313b0e6bfca87681ae0e791e829c0b4f81e12aaa766007a057ec63948cd",
+      "helper_sha256": "5da0acc70791a6007bb2855ec670187cf23b0c7dda25c584a84caf5d49a5c244",
+      "directory": "packages/04_rtc_thermal",
+      "rollback_sha256": "eee33a8babca3b24035cd42fe07c3d0a0be370d97370fd4c4415e43e7af2d268"
+    },
+    {
+      "status": "HOST_VERIFIED_NOT_FLASHED",
+      "experiment": "Original #178 kernel; final route/ownership/default callback audio HAL only",
+      "base_boot_sha256": "eee33a8babca3b24035cd42fe07c3d0a0be370d97370fd4c4415e43e7af2d268",
+      "boot_sha256": "2f7e759048367708065570d5e9b6e17072dbbcb321f289ebecb39326c133e1e7",
+      "boot_bytes": 6207488,
+      "partition_limit_bytes": 6291456,
+      "headroom_bytes": 83968,
+      "zimage_sha256": "a349c3dde4685ec58d17f96982cbe7c96e0af08db2b5fec472b6ccbad0c3e952",
+      "dtb_sha256": "5d93fbc1b05457a4321d14fb412ec5a23af0bab1331a10c22ea13ba3b73dae96",
+      "rootfs_sha256": "0ea9898f3f8338aedcfabeef3b2283cc7fbc2ea87251038aa0cd8c7cf0176030",
+      "initrd_start": "0x84100000",
+      "initrd_end": "0x842c651a",
+      "dtb_changed_properties": [
+        "/chosen/linux,initrd-end"
+      ],
+      "cpio_changed_records": [
+        "z1_audio.primary.mt6572.so"
+      ],
+      "replacement_hashes": {
+        "z1_audio.primary.mt6572.so": "0a2c5eaf2d39763f63ab46fc37624ff95c0a31b84986a2bc0c5996e8b428a338"
+      },
+      "system_image_written": false,
+      "board_tested": false,
+      "two_builds_byte_identical": true,
+      "builder_sha256": "0d9c5313b0e6bfca87681ae0e791e829c0b4f81e12aaa766007a057ec63948cd",
+      "helper_sha256": "5da0acc70791a6007bb2855ec670187cf23b0c7dda25c584a84caf5d49a5c244",
+      "directory": "packages/05_audio_only",
+      "rollback_sha256": "eee33a8babca3b24035cd42fe07c3d0a0be370d97370fd4c4415e43e7af2d268"
+    },
+    {
+      "status": "HOST_VERIFIED_NOT_FLASHED",
+      "experiment": "RTC+thermal builtins and final audio route/ownership HAL; Settings separate hot update",
+      "base_boot_sha256": "eee33a8babca3b24035cd42fe07c3d0a0be370d97370fd4c4415e43e7af2d268",
+      "boot_sha256": "fcebb5d08f97252594231d5a59c485b3ad4bece2aaf0ae3c89dd3167cf4bca84",
+      "boot_bytes": 6207488,
+      "partition_limit_bytes": 6291456,
+      "headroom_bytes": 83968,
+      "zimage_sha256": "59d87ee3c76c87059111a43dba735b02943c9ad9243d1833f1b3fd21078386b3",
+      "dtb_sha256": "5d93fbc1b05457a4321d14fb412ec5a23af0bab1331a10c22ea13ba3b73dae96",
+      "rootfs_sha256": "0ea9898f3f8338aedcfabeef3b2283cc7fbc2ea87251038aa0cd8c7cf0176030",
+      "initrd_start": "0x84100000",
+      "initrd_end": "0x842c651a",
+      "dtb_changed_properties": [
+        "/chosen/linux,initrd-end"
+      ],
+      "cpio_changed_records": [
+        "z1_audio.primary.mt6572.so"
+      ],
+      "replacement_hashes": {
+        "z1_audio.primary.mt6572.so": "0a2c5eaf2d39763f63ab46fc37624ff95c0a31b84986a2bc0c5996e8b428a338"
+      },
+      "system_image_written": false,
+      "board_tested": false,
+      "two_builds_byte_identical": true,
+      "builder_sha256": "0d9c5313b0e6bfca87681ae0e791e829c0b4f81e12aaa766007a057ec63948cd",
+      "helper_sha256": "5da0acc70791a6007bb2855ec670187cf23b0c7dda25c584a84caf5d49a5c244",
+      "directory": "packages/06_rtc_thermal_audio",
+      "rollback_sha256": "eee33a8babca3b24035cd42fe07c3d0a0be370d97370fd4c4415e43e7af2d268"
+    }
+  ],
+  "hot_files": [
+    {
+      "path": "hot/audio/SHA256SUMS",
+      "bytes": 269,
+      "sha256": "1f69efcaae30809125cc56b04a86ea3fb63d4f1aada681fe1666881f52fbe051"
+    },
+    {
+      "path": "hot/audio/audio.primary.mt6572.so",
+      "bytes": 13776,
+      "sha256": "0a2c5eaf2d39763f63ab46fc37624ff95c0a31b84986a2bc0c5996e8b428a338"
+    },
+    {
+      "path": "hot/audio/manifest.json",
+      "bytes": 775,
+      "sha256": "a3340f9ee38be70ed3f79c859f35c5ef9e2c52510adfa261d72ba38e61830945"
+    },
+    {
+      "path": "hot/audio/rollback.audio.primary.mt6572.so",
+      "bytes": 13628,
+      "sha256": "3fc2d96e91d57ff6ddeef7374700f16f4e74de926c85249bb96620a0f7c7c435"
+    },
+    {
+      "path": "hot/capture_policy/SHA256SUMS",
+      "bytes": 299,
+      "sha256": "e12e9ecd6005957b07bfba83a77c1786153305e596dc403796d948cd35d4af5b"
+    },
+    {
+      "path": "hot/capture_policy/manifest.json",
+      "bytes": 457,
+      "sha256": "984c918473e0b223e98b86323e78e8e73322ee8c75f81f253eb898f11c15f1d9"
+    },
+    {
+      "path": "hot/capture_policy/primary_audio_policy_configuration.xml",
+      "bytes": 1791,
+      "sha256": "41d4d0e4b074f30053bc73c19affd77f21c53f7a027f559127bda3c77131e2cb"
+    },
+    {
+      "path": "hot/capture_policy/rollback.primary_audio_policy_configuration.xml",
+      "bytes": 1790,
+      "sha256": "954d41f1838921c3fd4d75ad9660b1c63204806021208afe9cf815cb84424f37"
+    },
+    {
+      "path": "hot/diagnostics/README_20261201.txt",
+      "bytes": 3392,
+      "sha256": "3f797dc2b7a81ab1299660220663c71cd1a17df85f2d74cc2d10de70875e225e"
+    },
+    {
+      "path": "hot/diagnostics/SHA256SUMS",
+      "bytes": 265,
+      "sha256": "7d8b09a024e83629d2bb470fefc38fbec612d5d7d9b416d19af1af9f6821f84b"
+    },
+    {
+      "path": "hot/diagnostics/z1_cpu_cap_20261201.sh",
+      "bytes": 6191,
+      "sha256": "24a0f20d10340a7a517cd35f4f66cbbb75f790e7e88368261ad7d915eb61b57f"
+    },
+    {
+      "path": "hot/diagnostics/z1_snapshot_20261201.sh",
+      "bytes": 4499,
+      "sha256": "5111139e1c6492078fcb8672b1fb2bbc9e8e30696639dc5d9c8b669a09dd0ee2"
+    },
+    {
+      "path": "hot/gps_probe/GPS_INIT_PROBE.md",
+      "bytes": 5341,
+      "sha256": "fe5140e55f2e00d91106d3fcb7b545bc7351dc3522d03b5502bc298bffedb69e"
+    },
+    {
+      "path": "hot/gps_probe/SHA256SUMS",
+      "bytes": 165,
+      "sha256": "97f5f919b97e5a2db42245f813c1e36329089c96b18c4e42117f8830c3c3c763"
+    },
+    {
+      "path": "hot/gps_probe/gps-init-probe",
+      "bytes": 16332,
+      "sha256": "1dd14946cec23ebb3ffc3d9ccaaf20503b103038d9b9cc64342c41c152ae6d97"
+    },
+    {
+      "path": "hot/settings/SHA256SUMS",
+      "bytes": 412,
+      "sha256": "97784a10bc109f79b4d695e0620c5daf7ff90f350ae783b3fa8ccbe0cf438f5d"
+    },
+    {
+      "path": "hot/settings/Settings.soundfix.z1pt",
+      "bytes": 6366,
+      "sha256": "b871988baf4e47b0e952bed933f4778295e81395d4d4fbab47686bd54b3ecab4"
+    },
+    {
+      "path": "hot/settings/install_sound_fix.sh",
+      "bytes": 4554,
+      "sha256": "13c037151f31db142c35e9218101e2d4d6e387916b7306a8e2469f2b2d38838f"
+    },
+    {
+      "path": "hot/settings/manifest.json",
+      "bytes": 1079,
+      "sha256": "ccd81275978e7ab94567519c7abb75381b5ed5556dafeed5fc36c7a1303e2b80"
+    },
+    {
+      "path": "hot/settings/verification.txt",
+      "bytes": 965,
+      "sha256": "1f324c84c8f0d7ab9f5b98a446c9442d5d7e12ccb87711a318520a52d4a21c3b"
+    },
+    {
+      "path": "hot/settings/z1_b32",
+      "bytes": 4968,
+      "sha256": "5572f6b4ca9299122cc76e3180b9ee4b9bf89f729f444fbc5c12e389d3b1c8d7"
+    }
+  ],
+  "archive": "bridge_backups/products/products_z1_candidates_final_20261201",
+  "excluded": [
+    "kernel-source/",
+    "superseded/"
+  ],
+  "unresolved": [
+    "power reset / cold power key",
+    "NTC calibration and charging state machine",
+    "real backlight and frame-time acceptance",
+    "physical jack detection",
+    "WMT rail ownership",
+    "MMC timeout/request lifetime",
+    "GNSS initialization and MD1/CCCI/RIL hardware integration"
+  ],
+  "hot_total_bytes": 87314
+}
