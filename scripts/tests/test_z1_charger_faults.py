@@ -85,6 +85,18 @@ def main():
             "battery-registration retry")
     charger_struct = extract_braced(source, "struct z1_charger {")
     temp_enum = extract_braced(source, "enum z1_temp_gate {")
+    optional_fns = []
+    has_probe_handoff = (
+        "static void z1_charger_probe_handoff(" in source
+        and "static void z1_charger_heartbeat(" in source
+    )
+    if has_probe_handoff:
+        require(probe, "z1_charger_probe_handoff(chg, ret, dump0);",
+                "active LK handoff check in probe")
+        optional_fns.extend([
+            "static void z1_charger_probe_handoff(",
+            "static void z1_charger_heartbeat(",
+        ])
     functions = "\n\n".join(
         extract_function(source, signature)
         for signature in (
@@ -96,6 +108,7 @@ def main():
             "static int z1_charger_enable(",
             "static int z1_charger_disable(",
             "static int z1_charger_feed_wdt(",
+            *optional_fns,
             "static enum z1_temp_gate z1_charger_temp_check(",
             "static void z1_charger_apply(",
             "static bool z1_charger_update(",
@@ -1171,9 +1184,131 @@ static void test_status_separates_cable_from_charge(void)
 	puts("PASS actual-STATUS-probe-disabled-watchdog-expiry-unplug-read-error");
 }
 
+#ifdef Z1_HAS_PROBE_HANDOFF
+static void test_probe_handoff(void)
+{
+	struct z1_charger chg;
+	int i;
+
+	/* Active LK handoff (CHR_CON0=0x007b, online=1) must keep CHR_EN on. */
+	reset_charger(&chg);
+	map.regs[MT6323_CHR_CON0] =
+		BIT(Z1_CHR_CON0_RGS_CHRDET_SHIFT) |
+		Z1_CHR_CON0_VCDT_HV_EN |
+		Z1_CHR_CON0_CSDAC_EN |
+		Z1_CHR_CON0_CHR_EN;
+	chg.online = true;
+	z1_charger_probe_handoff(&chg, 0, map.regs[MT6323_CHR_CON0]);
+	CHECK(chg.charging);
+	CHECK(!chg.disable_pending);
+	CHECK((map.regs[MT6323_CHR_CON0] &
+	       (Z1_CHR_CON0_CHR_EN | Z1_CHR_CON0_CSDAC_EN)) ==
+	      (Z1_CHR_CON0_CHR_EN | Z1_CHR_CON0_CSDAC_EN));
+	for (i = 0; i < map.operation_count && i < MAX_OPERATIONS; i++) {
+		if (map.operations[i].kind == OP_UPDATE &&
+		    map.operations[i].reg == MT6323_CHR_CON0)
+			CHECK((map.operations[i].mask &
+			       (Z1_CHR_CON0_CHR_EN | Z1_CHR_CON0_CSDAC_EN)) ==
+			      (map.operations[i].val &
+			       (Z1_CHR_CON0_CHR_EN | Z1_CHR_CON0_CSDAC_EN)));
+	}
+
+	/* Before battery psy registers, an active handoff must keep WDT fed. */
+	map.operation_count = 0;
+	battery_present = 0;
+	z1_charger_apply(&chg, true);
+	CHECK(battery_lookups == 1);
+	CHECK(count_operations(OP_UPDATE, MT6323_CHR_CON13) > 0);
+	CHECK(!chg.disable_pending);
+
+	/* Handoff refresh fault falls back safely to disable. */
+	reset_charger(&chg);
+	map.regs[MT6323_CHR_CON0] =
+		BIT(Z1_CHR_CON0_RGS_CHRDET_SHIFT) |
+		Z1_CHR_CON0_CSDAC_EN |
+		Z1_CHR_CON0_CHR_EN;
+	chg.online = true;
+	map.fault_at = 0;
+	z1_charger_probe_handoff(&chg, 0, map.regs[MT6323_CHR_CON0]);
+	CHECK(!chg.charging);
+	CHECK(!chg.disable_pending);
+	CHECK(!(map.regs[MT6323_CHR_CON0] &
+		(Z1_CHR_CON0_CHR_EN | Z1_CHR_CON0_CSDAC_EN)));
+
+	/* Half-enabled, offline, or unreadable initial state must disable. */
+	reset_charger(&chg);
+	map.regs[MT6323_CHR_CON0] =
+		BIT(Z1_CHR_CON0_RGS_CHRDET_SHIFT) | Z1_CHR_CON0_CHR_EN;
+	chg.online = true;
+	z1_charger_probe_handoff(&chg, 0, map.regs[MT6323_CHR_CON0]);
+	CHECK(!chg.charging);
+	CHECK(!chg.disable_pending);
+	CHECK(!(map.regs[MT6323_CHR_CON0] &
+		(Z1_CHR_CON0_CHR_EN | Z1_CHR_CON0_CSDAC_EN)));
+
+	reset_charger(&chg);
+	map.regs[MT6323_CHR_CON0] =
+		Z1_CHR_CON0_CSDAC_EN | Z1_CHR_CON0_CHR_EN;
+	chg.online = false;
+	z1_charger_probe_handoff(&chg, 0, map.regs[MT6323_CHR_CON0]);
+	CHECK(!chg.charging);
+	CHECK(!(map.regs[MT6323_CHR_CON0] &
+		(Z1_CHR_CON0_CHR_EN | Z1_CHR_CON0_CSDAC_EN)));
+
+	/* A failed diagnostic read never permits inheriting live master bits. */
+	reset_charger(&chg);
+	map.regs[MT6323_CHR_CON0] =
+		BIT(Z1_CHR_CON0_RGS_CHRDET_SHIFT) |
+		Z1_CHR_CON0_CSDAC_EN | Z1_CHR_CON0_CHR_EN;
+	chg.online = true;
+	z1_charger_probe_handoff(&chg, -EIO, map.regs[MT6323_CHR_CON0]);
+	CHECK(!chg.charging);
+	CHECK(!chg.disable_pending);
+	CHECK(!(map.regs[MT6323_CHR_CON0] &
+		(Z1_CHR_CON0_CSDAC_EN | Z1_CHR_CON0_CHR_EN)));
+
+	/* Every single refresh failure must stop the inherited live master.
+	 * LK may have left arbitrary CV/CC/OV settings; do not keep charging
+	 * unless every reprogramming step and the master readback succeeded.
+	 */
+	{
+		int operations, fail;
+
+		reset_charger(&chg);
+		map.regs[MT6323_CHR_CON0] =
+			BIT(Z1_CHR_CON0_RGS_CHRDET_SHIFT) |
+			Z1_CHR_CON0_CSDAC_EN | Z1_CHR_CON0_CHR_EN;
+		chg.online = true;
+		z1_charger_probe_handoff(&chg, 0, map.regs[MT6323_CHR_CON0]);
+		operations = map.operation_count;
+		for (fail = 0; fail < operations; fail++) {
+			reset_charger(&chg);
+			map.regs[MT6323_CHR_CON0] =
+				BIT(Z1_CHR_CON0_RGS_CHRDET_SHIFT) |
+				Z1_CHR_CON0_CSDAC_EN | Z1_CHR_CON0_CHR_EN;
+			chg.online = true;
+			map.fault_at = fail;
+			z1_charger_probe_handoff(&chg, 0, map.regs[MT6323_CHR_CON0]);
+			/* Final CSDAC diagnostic read is explicitly non-fatal. */
+			if (fail == operations - 1) {
+				CHECK(chg.charging);
+			} else {
+				CHECK(!chg.charging);
+				CHECK(!(map.regs[MT6323_CHR_CON0] &
+					(Z1_CHR_CON0_CSDAC_EN | Z1_CHR_CON0_CHR_EN)));
+			}
+		}
+	}
+	puts("PASS active-LK-handoff-no-cutover-reset-and-refresh-faults");
+}
+#endif
+
 int main(void)
 {
 	test_watchdog_trigger_writes_repeat();
+#ifdef Z1_HAS_PROBE_HANDOFF
+	test_probe_handoff();
+#endif
 	test_status_separates_cable_from_charge();
 	test_battery_probe_notification();
 	test_batsns_probe_order_and_reference_release();
@@ -1196,7 +1331,10 @@ int main(void)
 }
 '''
     harness = (
-        harness.replace("CHARGER_DEFINES", defines)
+        harness.replace(
+            "CHARGER_DEFINES",
+            defines + ("\n#define Z1_HAS_PROBE_HANDOFF 1\n" if has_probe_handoff else ""),
+        )
         .replace("CHARGER_STRUCT", charger_struct)
         .replace("TEMP_ENUM", temp_enum)
         .replace("CHARGER_FUNCTIONS", functions)
