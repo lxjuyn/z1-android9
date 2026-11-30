@@ -74,13 +74,60 @@ int main(void)
 	ui = (struct z1_battery_ui){};
 	for (int i = 0; i < Z1_UI_LOW_CONFIRM_SWEEPS - 1; i++)
 		assert(z1_battery_ui_update(&ui, 59, 3300, false) == 59);
-	assert(z1_battery_ui_update(&ui, 59, 3300, false) == 58);
+	assert(z1_battery_ui_update(&ui, 59, 3300, false) == 0);
 	for (int i = 0; i < 100; i++)
 		z1_battery_ui_update(&ui, 0, 3300, false);
 	assert(ui.capacity == 0);
 	ui = (struct z1_battery_ui){};
 	for (int i = 0; i < 100; i++)
 		assert(z1_battery_ui_update(&ui, 100, 4280, true) == 100);
+
+
+	/* A seed of 66 must not remain high through minutes of actual low
+	 * voltage. Four independent ten-second sweeps span >=30 seconds.
+	 * USB presence cannot suppress a critically low live terminal.
+	 */
+	for (int supplied = 0; supplied <= 1; supplied++) {
+		for (int mv = 3400; mv <= 3450; mv += 50) {
+			ui = (struct z1_battery_ui){};
+			for (int i = 0; i < Z1_UI_LOW_CONFIRM_SWEEPS - 1; i++)
+				assert(z1_battery_ui_update(&ui, 66, mv, supplied) == 66);
+			int low = mv == 3400 ? 0 : 1;
+			assert(z1_battery_ui_update(&ui, 66, mv, supplied) == low);
+			for (int i = 0; i < 24; i++)
+				assert(z1_battery_ui_update(&ui, 66, mv, supplied) == low);
+			/* One high reading, including charger boost, cannot release. */
+			assert(z1_battery_ui_update(&ui, 66, 4200, true) == low);
+			assert(z1_battery_ui_update(&ui, 66, mv, true) == low);
+			for (int i = 0; i < Z1_UI_LOW_CONFIRM_SWEEPS; i++)
+				assert(z1_battery_ui_update(&ui, 66, 3800, true) == low);
+			/* Recover one point at a time, never the stale 66% seed. */
+			int before = ui.capacity;
+			for (int i = 0; i < 20; i++) {
+				int after = z1_battery_ui_update(&ui, 66, 3800, true);
+				assert(after >= before && after <= before + 1);
+				assert(after < 10);
+				before = after;
+			}
+		}
+	}
+	/* Failed ADC/supply reads break confirmation; repeated successful
+	 * low sweeps following the failure must start their own interval.
+	 */
+	ui = (struct z1_battery_ui){};
+	for (int i = 0; i < Z1_UI_LOW_CONFIRM_SWEEPS - 1; i++)
+		assert(z1_battery_ui_update(&ui, 66, 3330, false) == 66);
+	z1_battery_ui_sample_failed(&ui);
+	for (int i = 0; i < Z1_UI_LOW_CONFIRM_SWEEPS - 1; i++)
+		assert(z1_battery_ui_update(&ui, 66, 3330, false) == 66);
+	assert(z1_battery_ui_update(&ui, 66, 3330, false) == 0);
+	/* 3401 is low but not critical, 3451 is above the low threshold. */
+	for (int mv = 3401; mv <= 3451; mv += 50) {
+		ui = (struct z1_battery_ui){};
+		for (int i = 0; i < 40; i++)
+			z1_battery_ui_update(&ui, 66, mv, false);
+		assert(ui.capacity == (mv == 3401 ? 1 : 66));
+	}
 
 	assert(z1_oam_init(&state, &profile, 3800));
 	assert(state.d0 == 40 && state.d5 == 40 && state.r1_mohms == 250);
