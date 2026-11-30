@@ -550,15 +550,9 @@ diff -ruN /tmp/z1_settings_smali_orig/com/android/settings/notification/SoundSet
 diff -ruN /tmp/z1_settings_smali_orig/com/android/settings/notification/Z1SpeakerVolumePreference.smali /tmp/z1_settings_smali/com/android/settings/notification/Z1SpeakerVolumePreference.smali
 --- /tmp/z1_settings_smali_orig/com/android/settings/notification/Z1SpeakerVolumePreference.smali	2026-11-29 17:21:53.039289708 +0800
 +++ /tmp/z1_settings_smali/com/android/settings/notification/Z1SpeakerVolumePreference.smali	2026-11-29 17:43:46.083740786 +0800
-@@ -4,7 +4,7 @@
- 
- # direct methods
- .method public constructor <init>(Landroid/content/Context;)V
+@@ -6,1 +6,1 @@
 -    .registers 3
 +    .registers 4
- 
-     invoke-direct {p0, p1}, Landroid/support/v14/preference/SwitchPreference;-><init>(Landroid/content/Context;)V
- 
 @@ -20,8 +20,32 @@
  
      invoke-virtual {p0, v0}, Landroid/support/v7/preference/Preference;->setTitle(Ljava/lang/CharSequence;)V
