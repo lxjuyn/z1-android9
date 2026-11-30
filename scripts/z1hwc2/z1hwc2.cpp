@@ -70,10 +70,7 @@
 
 #include <algorithm>
 #include <atomic>
-#include <condition_variable>
 #include <map>
-#include <mutex>
-#include <string>
 #include <type_traits>
 #include <vector>
 
@@ -416,11 +413,76 @@ struct z1_layer {
 	z1_fb fb;
 };
 
+struct z1_mutex {
+	pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+	void lock() { pthread_mutex_lock(&mu); }
+	void unlock() { pthread_mutex_unlock(&mu); }
+	bool try_lock() { return pthread_mutex_trylock(&mu) == 0; }
+};
+
+struct z1_cond {
+	pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+	void notify_one() { pthread_cond_signal(&cv); }
+	void wait_locked(z1_mutex &m) { pthread_cond_wait(&cv, &m.mu); }
+};
+
+struct z1_lock_guard {
+	z1_mutex &m;
+	explicit z1_lock_guard(z1_mutex &mutex) : m(mutex) { m.lock(); }
+	~z1_lock_guard() { m.unlock(); }
+	z1_lock_guard(const z1_lock_guard &) = delete;
+	z1_lock_guard &operator=(const z1_lock_guard &) = delete;
+};
+
+struct z1_try_lock {
+	z1_mutex &m;
+	bool locked;
+	explicit z1_try_lock(z1_mutex &mutex) : m(mutex), locked(m.try_lock()) {}
+	~z1_try_lock() { if (locked) m.unlock(); }
+	bool owns_lock() const { return locked; }
+	z1_try_lock(const z1_try_lock &) = delete;
+	z1_try_lock &operator=(const z1_try_lock &) = delete;
+};
+
+struct z1_text {
+	static constexpr size_t npos = (size_t)-1;
+	char buf[4096];
+	size_t len;
+	size_t size() const { return len; }
+	const char *data() const { return buf; }
+	void assign(const char *s, size_t n) {
+		if (!s)
+			n = 0;
+		if (n >= sizeof(buf))
+			n = sizeof(buf) - 1;
+		if (n)
+			memcpy(buf, s, n);
+		buf[n] = '\0';
+		len = n;
+	}
+	z1_text &operator=(const char *s) {
+		assign(s, s ? strlen(s) : 0);
+		return *this;
+	}
+	size_t find(const char *needle) const {
+		if (!needle)
+			return npos;
+		const char *p = strstr(buf, needle);
+		return p ? (size_t)(p - buf) : npos;
+	}
+	bool operator==(const char *s) const {
+		if (!s)
+			return false;
+		size_t n = strlen(s);
+		return n == len && memcmp(buf, s, n) == 0;
+	}
+};
+
 struct z1_hwc2 : public hwc2_device_t {
 	/* callbacks */
-	std::mutex callback_registration_lock;
-	std::mutex vsync_callback_lock;
-	std::condition_variable vsync_callback_idle;
+	z1_mutex callback_registration_lock;
+	z1_mutex vsync_callback_lock;
+	z1_cond vsync_callback_idle;
 	bool vsync_callback_active;
 	hwc2_callback_data_t hotplug_data;
 	hwc2_callback_data_t vsync_data;
@@ -532,7 +594,7 @@ struct z1_hwc2 : public hwc2_device_t {
 	uint32_t vsync_intervals;
 	uint64_t vsync_interval_ns;
 	uint64_t vsync_interval_max_ns;
-	std::string dump_text;
+	z1_text dump_text;
 	bool first_commit_logged;
 	int mode_force_client;		/* debug.z1.hwc.mode == 0 */
 };
@@ -541,8 +603,8 @@ struct z1_hwc2 : public hwc2_device_t {
 
 /* Composer debug dumps can run outside the display command thread. Keep
  * diagnostics synchronized without ever taking the present lock in vsync. */
-static std::mutex present_stats_lock;
-static std::mutex vsync_stats_lock;
+static z1_mutex present_stats_lock;
+static z1_mutex vsync_stats_lock;
 
 static uint64_t now_ms(void)
 {
@@ -662,7 +724,7 @@ static void *vsync_thread_fn(void *arg)
 					  (uint64_t)vbl.reply.tval_usec * 1000ull;
 		if (last_vblank_ns && vblank_ns > last_vblank_ns) {
 			uint64_t interval = vblank_ns - last_vblank_ns;
-			std::lock_guard<std::mutex> lock(vsync_stats_lock);
+			z1_lock_guard lock(vsync_stats_lock);
 
 			h->vsync_interval_ns += interval;
 			h->vsync_interval_max_ns =
@@ -673,7 +735,7 @@ static void *vsync_thread_fn(void *arg)
 		hwc2_function_pointer_t callback;
 		hwc2_callback_data_t data;
 		{
-			std::lock_guard<std::mutex> lock(h->vsync_callback_lock);
+			z1_lock_guard lock(h->vsync_callback_lock);
 			if (!h->vsync_on || h->vsync_stop || !h->cb_vsync)
 				continue;
 			callback = h->cb_vsync;
@@ -694,10 +756,10 @@ static void *vsync_thread_fn(void *arg)
 			((vsync_fn)callback)(data, 0, ts);
 		}
 		{
-			std::lock_guard<std::mutex> lock(h->vsync_callback_lock);
+			z1_lock_guard lock(h->vsync_callback_lock);
 			h->vsync_callback_active = false;
+			h->vsync_callback_idle.notify_one();
 		}
-		h->vsync_callback_idle.notify_one();
 	}
 	return nullptr;
 }
@@ -1538,11 +1600,12 @@ static int32_t z1_register_callback(hwc2_device_t *d, int32_t descriptor,
 		h->refresh_data = data;
 		break;
 	case HWC2_CALLBACK_VSYNC: {
-		std::lock_guard<std::mutex> registration(h->callback_registration_lock);
-		std::unique_lock<std::mutex> lock(h->vsync_callback_lock);
+		z1_lock_guard registration(h->callback_registration_lock);
+		z1_lock_guard lock(h->vsync_callback_lock);
 		/* HwcHal can destroy the old receiver as soon as this returns. */
 		h->cb_vsync = nullptr;
-		h->vsync_callback_idle.wait(lock, [h] { return !h->vsync_callback_active; });
+		while (h->vsync_callback_active)
+			h->vsync_callback_idle.wait_locked(h->vsync_callback_lock);
 		h->vsync_data = data;
 		h->cb_vsync = fn;
 		break;
@@ -2557,7 +2620,7 @@ static int32_t z1_present_display(hwc2_device_t *d, hwc2_display_t display,
 	*out_retire_fence = -1;
 	if (display != 0)
 		return HWC2_ERROR_BAD_DISPLAY;
-	std::lock_guard<std::mutex> stats_lock(present_stats_lock);
+	z1_lock_guard stats_lock(present_stats_lock);
 	h->present_calls++;
 	if (z1_retry_pending_wake(h) != HWC2_ERROR_NONE) {
 		h->present_error++;
@@ -2970,7 +3033,7 @@ static void z1_dump(hwc2_device_t *d, uint32_t *out_size, char *out_buffer)
 
 	auto build_dump = [&]() {
 		char text[4096];
-		std::unique_lock<std::mutex> stats(present_stats_lock, std::try_to_lock);
+		z1_try_lock stats(present_stats_lock);
 		if (!stats.owns_lock()) {
 			h->dump_text = "z1hwc2_metrics unavailable=present_in_progress\n";
 			return;
@@ -2987,7 +3050,7 @@ static void z1_dump(hwc2_device_t *d, uint32_t *out_size, char *out_buffer)
 		uint32_t vsync_intervals;
 		uint64_t avg_vsync_ns, max_vsync_ns;
 		{
-			std::lock_guard<std::mutex> lock(vsync_stats_lock);
+			z1_lock_guard lock(vsync_stats_lock);
 			vsync_intervals = h->vsync_intervals;
 			avg_vsync_ns = vsync_intervals
 				? h->vsync_interval_ns / vsync_intervals : 0;
@@ -3055,8 +3118,8 @@ static void z1_dump(hwc2_device_t *d, uint32_t *out_size, char *out_buffer)
 		h->dump_text.assign(text, (size_t)n);
 	};
 
-	static std::mutex dump_lock;
-	std::lock_guard<std::mutex> dump_guard(dump_lock);
+	static z1_mutex dump_lock;
+	z1_lock_guard dump_guard(dump_lock);
 	if (!out_buffer) {
 		build_dump();
 		*out_size = (uint32_t)h->dump_text.size();

@@ -195,7 +195,7 @@ static void dump_contract_queries_then_copies() {
     CHECK(needed > 0);
     CHECK(h.dump_text.size() == needed);
     CHECK(h.dump_text.find("z1hwc2_metrics version=") == 0);
-    CHECK(h.dump_text.find("copy_bytes=4096") != std::string::npos);
+    CHECK(h.dump_text.find("copy_bytes=4096") != z1_text::npos);
 
     h.copy_bytes = 8192;
     std::vector<char> short_buffer(needed - 17u);
@@ -209,11 +209,11 @@ static void dump_contract_queries_then_copies() {
     z1_dump(&h, &capacity, full.data());
     CHECK(capacity == needed);
     CHECK(!memcmp(full.data(), h.dump_text.data(), needed));
-    CHECK(h.dump_text.find("copy_bytes=4096") != std::string::npos);
+    CHECK(h.dump_text.find("copy_bytes=4096") != z1_text::npos);
 
     // A dump must not stall waiting for an in-flight present or read its
     // mutable counters without acquiring the lock.
-    std::lock_guard<std::mutex> present(present_stats_lock);
+    z1_lock_guard present(present_stats_lock);
     std::thread dump([&] {
         z1_dump(&h, &needed, nullptr);
         CHECK(h.dump_text == "z1hwc2_metrics unavailable=present_in_progress\n");

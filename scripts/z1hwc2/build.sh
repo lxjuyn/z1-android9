@@ -396,7 +396,14 @@ verify_so() {
     # object leaves undefined has to be exported by a library that is present
     # on the device.  On the Z1 that is the device libc++.so, which bundles
     # libc++abi — this line records that the symbols really are available.
-    local abi_undef abi_sym abi_miss abi_lib abi_n
+    local abi_undef abi_sym abi_miss abi_lib abi_n ndk_stl
+    ndk_stl=$("$NM_BIN" -D -u "$so" 2>/dev/null | awk '{print $NF}' |
+        grep -E '_ZNSt6__ndk1|_ZNKSt6__ndk1' | sort -u || true)
+    if [ -n "$ndk_stl" ]; then
+        printf '  [FAIL] %-42s NDK __ndk1 STL symbols cannot resolve against device libc++.so:\n' "no __ndk1 STL UND symbols"
+        printf '%s\n' "$ndk_stl" | sed 's/^/          missing: /'
+        rc=1
+    fi
     abi_lib=$DEVICE_LIBS/libc++.so
     if [ -r "$abi_lib" ]; then
         abi_undef=$("$NM_BIN" -D -u "$so" 2>/dev/null | awk '{print $NF}' |
@@ -414,8 +421,27 @@ verify_so() {
                 printf '  [info] %-44s %s\n' "C++ ABI" \
                     "$abi_n undefined __cxa_*/__gxx_*/_Unwind_* sym(s), all exported by $(basename -- "$abi_lib")"
             else
-                printf '  [info] %-44s not exported by %s:%s\n' "C++ ABI" \
+                printf '  [FAIL] %-42s not exported by %s:%s\n' "C++ ABI" \
                     "$(basename -- "$abi_lib")" "$abi_miss"
+                rc=1
+            fi
+        fi
+        # Also verify every unversioned UND symbol resolves against EXPECTED_NEEDED device libs when present.
+        local all_present=1 lib_p
+        for lib_p in $EXPECTED_NEEDED; do
+            [ -r "$DEVICE_LIBS/$lib_p" ] || { all_present=0; break; }
+        done
+        if [ "$all_present" -eq 1 ]; then
+            local sym_miss
+            sym_miss=$(comm -23 \
+                <("$NM_BIN" -D -u "$so" 2>/dev/null | awk '{print $NF}' | sed 's/@.*//' | grep -v '^$' | sort -u) \
+                <(for lib_p in $EXPECTED_NEEDED; do "$NM_BIN" -D --defined-only "$DEVICE_LIBS/$lib_p" 2>/dev/null; done | awk '{print $NF}' | sed 's/@.*//' | sort -u) || true)
+            if [ -n "$sym_miss" ]; then
+                printf '  [FAIL] %-42s unresolved vs DEVICE_LIBS:\n' "all UND symbols in DEVICE_LIBS"
+                printf '%s\n' "$sym_miss" | sed 's/^/          missing: /'
+                rc=1
+            else
+                printf '  [info] %-44s all UND symbols resolve in DEVICE_LIBS\n' "device symbol closure"
             fi
         fi
     fi

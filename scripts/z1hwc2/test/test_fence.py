@@ -41,9 +41,10 @@ def main():
         definitions.append(blocks[0])
     for name in ('Z1_HWC_VERSION', 'Z1_HANDLE_MAGIC', 'Z1_MAX_PLANES'):
         definitions.append(re.search(r'^#define ' + name + r'\s+[^\n]+', src, re.M).group(0))
-    for name in ('z1_handle', 'z1_plane', 'z1_fb', 'z1_dumb', 'z1_layer', 'z1_hwc2'):
+    for name in ('z1_handle', 'z1_plane', 'z1_fb', 'z1_dumb', 'z1_layer',
+                 'z1_mutex', 'z1_cond', 'z1_lock_guard', 'z1_try_lock', 'z1_text', 'z1_hwc2'):
         definitions.append(re.search(r'^struct ' + name + r'\b[^{}]*\{.*?^\};', src, re.M | re.S).group(0))
-    bodies = re.search(r'^static std::mutex present_stats_lock;\nstatic std::mutex vsync_stats_lock;', src, re.M).group(0) + '\n'
+    bodies = re.search(r'^static z1_mutex present_stats_lock;\nstatic z1_mutex vsync_stats_lock;', src, re.M).group(0) + '\n'
     bodies += '\n\n'.join(function(src, name) for name in
                          ('now_ms', 'read_clock_ns', 'elapsed_ns', 'record_copy',
                           'record_acquire_wait', 'record_commit',
