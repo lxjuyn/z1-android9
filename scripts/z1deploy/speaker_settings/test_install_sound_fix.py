@@ -25,6 +25,9 @@ if os.environ.get('FAIL')==name: sys.exit(9)
 if name=='id': print('0')
 elif name=='stat': print('0:0:'+subprocess.check_output(['/usr/bin/stat','-c','%a',sys.argv[-1]],text=True).strip())
 elif name=='ls': print('u:object_r:system_file:s0 '+sys.argv[-1])
+elif name=='df':
+    if os.environ.get('LOW_SPACE')=='1': print('Filesystem 1024-blocks Used Available Capacity Mounted on\\nfixture 100 99 1 99% /')
+    else: sys.exit(subprocess.call(['/usr/bin/df']+sys.argv[1:]))
 elif name in ('chcon','chown','sync'): pass
 else: sys.exit(99)
 '''
@@ -44,7 +47,7 @@ class InstallerTest(unittest.TestCase):
         self.bin = self.p / 'bin'; self.bin.mkdir()
         self.apk = self.p / 'Settings.apk'; shutil.copyfile(BASE, self.apk); self.apk.chmod(0o644)
         shutil.copyfile(PAYLOAD, self.stage / PAYLOAD.name)
-        for cmd in ('id', 'stat', 'ls', 'chcon', 'chown', 'sync'):
+        for cmd in ('id', 'stat', 'ls', 'chcon', 'chown', 'sync', 'df'):
             f = self.bin / cmd; f.write_text(MOCK); f.chmod(0o755)
         self.env = dict(os.environ, PATH=str(self.bin)+':'+os.environ['PATH'], FAIL='')
 
@@ -106,6 +109,17 @@ class InstallerTest(unittest.TestCase):
         (self.stage/'state/candidate.apk').unlink()
         self.run_mode('rollback')
         self.assertEqual(self.digest(), OLD)
+
+    def test_space_guard_precedes_scratch_and_live_writes(self):
+        self.env['LOW_SPACE'] = '1'
+        self.run_mode('prepare', 1)
+        self.assertFalse((self.stage/'state').exists())
+        self.env['LOW_SPACE'] = '0'
+        self.run_mode('prepare')
+        self.env['LOW_SPACE'] = '1'
+        self.run_mode('apply', 1)
+        self.assertEqual(self.digest(), OLD)
+        self.assertEqual(list(self.p.glob('Settings.apk.z1sound.*')), [])
 
 
 if __name__ == '__main__':

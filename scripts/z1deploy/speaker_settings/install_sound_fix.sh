@@ -7,6 +7,11 @@ fail() { printf 'Z1_SOUND_FIX_ERROR %s\n' "$*" >&2; exit 1; }
 hash() { sha256sum "$1" | awk '{print $1}'; }
 check() { [ -f "$1" ] && [ ! -L "$1" ] && [ "$(hash "$1")" = "$2" ] || fail "hash/type mismatch: $1"; }
 label() { ls -Zd "$1" | awk '{print $1}'; }
+space() {
+    available=$(df -Pk "$1" | awk 'NR == 2 {print $4}')
+    case "$available" in ''|*[!0-9]*) fail "cannot read free space: $1" ;; esac
+    [ "$available" -ge "$2" ] || fail "insufficient free KiB on $1: $available < $2"
+}
 old=a9f8d0c286bf0ca40928ff4c42adeed238099da71aaa3b3cc6898b5035f3bda4
 new=a738dd209e3acbf929d8c4c34c2080c83afac3cc93849baf812b8641dbaf7af3
 delta=b871988baf4e47b0e952bed933f4778295e81395d4d4fbab47686bd54b3ecab4
@@ -34,6 +39,8 @@ if [ "$mode" = prepare ]; then
     [ "$(stat -c '%u:%g:%a' "$apk")" = 0:0:644 ] || fail 'unexpected APK owner/mode'
     context=$(label "$apk")
     case "$context" in u:object_r:*:s0) ;; *) fail 'unexpected/missing SELinux label' ;; esac
+    # original + extracted DEX + combined basis + candidate, with reserve.
+    space "$dir" 196608
     umask 077
     mkdir "$state" || fail 'state already exists; preserve it and use a fresh staging directory'
     cp -p "$apk" "$state/original.apk"
@@ -68,6 +75,7 @@ if [ "$(hash "$apk")" = "$wanted" ]; then
 fi
 check "$apk" "$expected"
 [ "$(stat -c '%u:%g:%a' "$apk")" = 0:0:644 ] && [ "$(label "$apk")" = "$context" ] || fail 'live metadata changed'
+space "${apk%/*}" 57344
 tmp=${apk}.z1sound.$$
 [ ! -e "$tmp" ] && [ ! -L "$tmp" ] || fail 'temporary destination exists'
 trap 'rm -f "$tmp"' EXIT
