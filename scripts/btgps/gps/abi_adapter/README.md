@@ -43,3 +43,8 @@ scripts/btgps/gps/abi_adapter/build.sh /tmp/gps-abi-adapter
 Host verification proves ELF architecture, exported `HMI`, SONAME, and the
 factory symbol lookup. It does not prove device loading, STP transport, a
 satellite fix, NMEA delivery, or a location callback. Those remain board gates.
+
+R7 keeps framework GNSS gated because legacy initialization has blocked a
+system_server watchdog. Use the [isolated initialization probe](GPS_INIT_PROBE.md)
+to gather phase and timeout evidence before enabling framework registration.
+It can be uploaded as a small standalone binary without rewriting system.img.
