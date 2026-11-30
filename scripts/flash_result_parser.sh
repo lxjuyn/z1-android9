@@ -9,23 +9,21 @@ mtk_output_failed() {
 }
 
 mtk_output_connected() {
-  local out
+  local out wait_hint hint_lines
   out=$(mtk_normalize_output "$1")
-  # The pinned client prints only its preloader hint and progress dots when
-  # it keeps waiting for a successful handshake. Any other output is unknown.
-  if printf '%s\n' "$out" | grep -Fq 'Power off the phone before connecting.' &&
-     ! printf '%s\n' "$out" | grep -qvE '^[[:space:].]*$|^[[:space:]]*(Port - Hint:|Power off the phone before connecting\.|For brom mode, press and hold vol up, vol dwn, or all hw buttons and connect usb\.|For preloader mode, don.t press any hw button and connect usb\.|If it is already connected and on, hold power for 10 seconds to reset\.|fuse library not installed)[[:space:]]*$'; then
+  # The pinned client may omit the Power-off line while waiting. Require at
+  # least one complete connection instruction and ONLY known whole hint lines.
+  # Neither progress dots nor an informational Hint/fuse/reset line is enough.
+  wait_hint="(Power off the phone before connecting\.|For brom mode, press and hold vol up, vol dwn, or all hw buttons and connect usb\.|For preloader mode, don['’]t press any hw button and connect usb\.|No device found\. Please reconnect\.)"
+  hint_lines="($wait_hint|Port - Hint:|If it is already connected and on, hold power for 10 seconds to reset\.|fuse library not installed)"
+  if printf '%s\n' "$out" | grep -qE "^[[:space:]]*$wait_hint[[:space:]]*$" &&
+     ! printf '%s\n' "$out" | grep -qvE "^[[:space:].]*$|^[[:space:]]*$hint_lines[[:space:]]*$"; then
     return 1
   fi
-  # Transfer/DA evidence wins over a later disconnect or timeout.
-  if printf '%s\n' "$out" | grep -qiE '(Write:|Read:|Erase:|Format:|Wrote |Formatted |Failed to (write|format)|sdmmc_write_data|Data ack|Handling da commands|DALegacy|DAXFlash|m_emmc_|sync done|(^| - )device (detected|found)|BROM mode|preloader.*(CPU|connected)|connection established)'; then
-    return 0
-  fi
-  # Only an explicitly clean no-device transcript may skip recovery. Unknown,
-  # empty and truncated output is not proof that no destructive I/O occurred.
-  if printf '%s\n' "$out" | grep -qiE '(nothing connected|no preloader|preloader not (found|detected)|no device|device not found|waiting for (device|preloader)|please (connect|reconnect))'; then
-    return 1
-  fi
+  # Transfer/DA output is not whitelisted: it always wins over later hints.
+  # Unknown, empty and truncated output is not proof that no destructive I/O
+  # occurred. Do not let a loose 'no preloader'/'please reconnect' substring
+  # override unknown output (DA may say 'No preloader given' after connecting).
   return 0
 }
 

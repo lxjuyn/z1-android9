@@ -16,6 +16,13 @@ SUCCESS = f"Wrote {IMAGE} to sector 137728 with sector count 1843200."
 ERASE = "Formatted sector 137728 with sector count 1843200."
 PARTIAL = "Done |----| 0.1% Write: (0x100000/0x38400000)\rProgress: 86.8% Write:\nUSBError(5)\nData ack failed for sdmmc_write_data"
 NO_DEVICE = "No device found. Please reconnect."
+# Observed 2026-11-30 23:22 timeout tail (rc=124), replayed as a clean
+# hint-only transcript; the wrapper did not retain its complete backend output.
+WAIT_WITHOUT_POWER_OFF = """For preloader mode, don't press any hw button and connect usb.
+If it is already connected and on, hold power for 10 seconds to reset.
+
+
+......"""
 
 
 class ParserTests(unittest.TestCase):
@@ -69,6 +76,29 @@ If it is already connected and on, hold power for 10 seconds to reset.
         self.assertFalse(self.predicate("mtk_output_connected", hint))
         self.assertTrue(self.predicate("mtk_output_connected", hint + "\nHandshake successful."))
         self.assertTrue(self.predicate("mtk_output_connected", hint + "\n" + ERASE))
+
+    def test_observed_timeout_hint_without_power_off_line(self):
+        for hint in (WAIT_WITHOUT_POWER_OFF,
+                     WAIT_WITHOUT_POWER_OFF.replace("don't", "don’t"),
+                     '\033[32m' + WAIT_WITHOUT_POWER_OFF.replace('\n', '\r\n') + '\033[0m'):
+            with self.subTest(hint=hint):
+                self.assertFalse(self.predicate('mtk_output_connected', hint))
+
+    def test_wait_hint_does_not_hide_unknown_truncated_or_transfer_output(self):
+        for extra in ('Unexpected output', 'For preloader mode, don',
+                      'Preloader - No preloader given. Searching for preloader',
+                      NO_DEVICE + '\nunknown', 'Handling da commands ...',
+                      PARTIAL, ERASE, SUCCESS, 'Read: 0x100', 'connection established'):
+            with self.subTest(extra=extra):
+                self.assertTrue(self.predicate('mtk_output_connected', WAIT_WITHOUT_POWER_OFF + '\n' + extra))
+                self.assertTrue(self.predicate('mtk_output_connected', extra + '\n' + WAIT_WITHOUT_POWER_OFF))
+        for out in ('', '......', 'Port - Hint:\n......', 'fuse library not installed',
+                    'If it is already connected and on, hold power for 10 seconds to reset.',
+                    "For preloader mode, don't press any hw button and connect usb",
+                    'For preloader mode, donXt press any hw button and connect usb.',
+                    NO_DEVICE + '\nunknown', 'No device found. Please reconnect'):
+            with self.subTest(out=out):
+                self.assertTrue(self.predicate('mtk_output_connected', out))
 
     def test_erase_matrix(self):
         for out, rc, expected in [(ERASE, "0", True), (ERASE, "1", False),
@@ -184,6 +214,15 @@ sys.exit(step.get('rc', 0))
     def test_clean_no_connect_does_not_rollback(self):
         rc, _ = self.run_mock([erase(out=NO_DEVICE), write(out=NO_DEVICE)])
         self.assertEqual(rc, 2)
+
+    def test_observed_wait_timeout_does_not_start_rollback(self):
+        rc, out = self.run_mock([
+            erase(out=WAIT_WITHOUT_POWER_OFF) | {'rc': 124},
+            write(out=WAIT_WITHOUT_POWER_OFF) | {'rc': 124},
+        ])
+        self.assertEqual(rc, 2)
+        self.assertIn('擦除未与设备建立连接', out)
+        self.assertNotIn('=== 回滚:', out)
 
     def test_truncated_target_requires_rollback(self):
         rc, _ = self.run_mock([erase(out=NO_DEVICE), write(out=""), write("rollback")])
