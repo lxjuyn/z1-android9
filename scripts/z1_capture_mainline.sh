@@ -1,5 +1,5 @@
 #!/bin/bash
-# 抓 mainline kernel 启动日志，经 ESP32-C3 USB-SJAG ↔ UART1 桥。
+# 抓 mainline kernel 启动日志；同一 by-id 断线后自动重连并续写。
 # C3 IDF 固件 UART1 固定 921600；PC 侧 USB CDC line coding 始终保持 115200。
 # 用法: z1_capture_mainline.sh [max_seconds] [image]（默认 3600 秒）
 set -u
@@ -7,9 +7,10 @@ set -u
 MAX="${1:-3600}"
 IMAGE="${2:-${Z1_IMAGE:-}}"
 IMAGE_SHA256="${Z1_IMAGE_SHA256:-}"
-LOG_DIR=/home/lxj/claude/6572/mainline_recon
-LOCK_FILE=/tmp/z1_mainline_capture.lock
-PID_FILE=/tmp/z1_mainline_capture.pid
+LOG_DIR=${Z1_CAPTURE_LOG_DIR:-/home/lxj/claude/6572/mainline_recon}
+LOCK_FILE=${Z1_CAPTURE_LOCK_FILE:-/tmp/z1_mainline_capture.lock}
+PID_FILE=${Z1_CAPTURE_PID_FILE:-/tmp/z1_mainline_capture.pid}
+RETRY_SECONDS=${Z1_CAPTURE_RETRY_SECONDS:-1}
 PID_FILE_CREATED=0
 LOG=
 CAP_PID=
@@ -19,6 +20,10 @@ case "$MAX" in
     ''|*[!0-9]*) printf 'ERROR: max_seconds must be a positive integer\n' >&2; exit 2 ;;
 esac
 [ "$MAX" -gt 0 ] || { printf 'ERROR: max_seconds must be greater than zero\n' >&2; exit 2; }
+case "$RETRY_SECONDS" in
+    ''|*[!0-9]*|0) printf 'ERROR: retry_seconds must be a positive integer\n' >&2; exit 2 ;;
+esac
+[ "$RETRY_SECONDS" -le 60 ] || { printf 'ERROR: retry_seconds must be <= 60\n' >&2; exit 2; }
 
 PORT="${C3_PORT:-}"
 PORT_KIND=c3-usb-cdc
@@ -29,16 +34,26 @@ if [ -z "$PORT" ]; then
         link=$(find /dev/serial/by-id -maxdepth 1 -type l -name "$pat" 2>/dev/null | head -n1)
         [ -n "$link" ] && break
     done
-    [ -n "$link" ] && PORT=$(readlink -f "$link")
+    [ -n "$link" ] && PORT=$link
 fi
-[ -n "$PORT" ] && [ -c "$PORT" ] || {
+[ -n "$PORT" ] || {
     printf 'ERROR: USB serial port not found (Espressif / GigaDevice / 1a86 / QinHeng by-id)\n' >&2
     printf 'Available /dev/serial/by-id ports:\n' >&2
     ls -1 /dev/serial/by-id/ 2>/dev/null | sed 's/^/  /' >&2 || printf '  (none)\n' >&2
     exit 1
 }
+# Pin an explicit tty node to its stable identity when one exists. Never
+# rediscover another adapter after disconnect (a gadget may take ttyUSB0).
+if [ -c "$PORT" ] && [[ "$PORT" != /dev/serial/by-id/* ]]; then
+    for link in /dev/serial/by-id/*; do
+        if [ -L "$link" ] && [ "$(readlink -f "$link")" = "$(readlink -f "$PORT")" ]; then
+            PORT=$link
+            break
+        fi
+    done
+fi
 case "$PORT" in
-    /dev/ttyACM*) PORT_KIND=ch340-uart ;;
+    *usb-1a86_*|*usb-QinHeng_*|/dev/ttyUSB*) PORT_KIND=ch340-uart ;;
 esac
 if [ -n "${Z1_CAPTURE_PORT_KIND:-}" ]; then
     PORT_KIND=$Z1_CAPTURE_PORT_KIND
@@ -49,16 +64,16 @@ case "$PORT_KIND" in
         UART1_BAUD=921600
         ;;
     ch340-uart)
-        # CH340 直连 Z1 UART1, 波特率须匹配当前 Z1 console(115200, 用 921600 会复现 console 冻结)
-        HOST_BAUD=115200
-        UART1_BAUD=115200
+        # CH340 wire baud must match the current Z1 console.
+        HOST_BAUD=921600
+        UART1_BAUD=921600
         ;;
     *)
         printf 'ERROR: unsupported capture port kind: %s\n' "$PORT_KIND" >&2
         exit 1
         ;;
 esac
-# Z1_CAPTURE_BAUD 覆盖抓取波特率(当前 Z1 console=115200);
+# Z1_CAPTURE_BAUD 可覆盖旧镜像的抓取波特率；
 # CH340 直连时 wire baud == console baud, 同步 UART1_BAUD。
 if [ -n "${Z1_CAPTURE_BAUD:-}" ]; then
     HOST_BAUD=$Z1_CAPTURE_BAUD
@@ -139,33 +154,44 @@ fi
     printf '%s\n' 'capture_payload_begin'
 } >&3 || { printf 'ERROR: cannot write capture metadata: %s\n' "$LOG" >&2; exit 1; }
 
-# C3 USB-SJAG remains a USB byte stream at 115200; a direct CH340 UART
-# adapter must instead follow Z1 UART1 at the current console baud (115200).
-if ! stty -F "$PORT" "$HOST_BAUD" raw -echo -echoe -echok -echoctl -echoke; then
-    printf 'ERROR: failed to configure capture port: %s\n' "$PORT" >&2
-    exit 1
-fi
-
-# 不预读/不 drain：DEBUG_LL 的第一字节（例如 entry marker !）必须保留。
-# 新 session 使信号清理可同时终止 timeout 和 tr。
 PAYLOAD_BEGIN_BYTES=$(wc -c < "$LOG" 2>/dev/null || printf 0)
-# Flush each serial read immediately so short shell replies reach z1push before its timeout.
-setsid timeout --foreground "$MAX" stdbuf -o0 tr -d '\000' < "$PORT" >&3 2>&3 &
-CAP_PID=$!
 printf '%s\n' "$$" > "$PID_FILE" || { printf 'ERROR: cannot write PID file: %s\n' "$PID_FILE" >&2; exit 1; }
 PID_FILE_CREATED=1
-printf '[cap] ready: port=%s kind=%s host=%s UART1=%s log=%s max=%ss\n' "$PORT" "$PORT_KIND" "$HOST_BAUD" "$UART1_BAUD" "$LOG" "$MAX"
-
-if wait "$CAP_PID"; then
-    READER_STATUS=0
-else
-    READER_STATUS=$?
-fi
-CAP_PID=
+DEADLINE=$((SECONDS + MAX))
+CONNECTIONS=0
+WAITING=0
+printf '[cap] watching: port=%s kind=%s host=%s UART1=%s log=%s max=%ss\n' "$PORT" "$PORT_KIND" "$HOST_BAUD" "$UART1_BAUD" "$LOG" "$MAX"
+while [ "$SECONDS" -lt "$DEADLINE" ]; do
+    if [ -c "$PORT" ] && stty -F "$PORT" "$HOST_BAUD" raw -echo -echoe -echok -echoctl -echoke 2>/dev/null; then
+        CONNECTIONS=$((CONNECTIONS + 1))
+        WAITING=0
+        REMAINING=$((DEADLINE - SECONDS))
+        [ "$REMAINING" -gt 0 ] || break
+        printf '\n[cap] connected=%s port=%s target=%s baud=%s time=%s\n' "$CONNECTIONS" "$PORT" "$(readlink -f "$PORT")" "$HOST_BAUD" "$(date -Is)" >&3
+        printf '[cap] ready: connection=%s port=%s baud=%s\n' "$CONNECTIONS" "$PORT" "$HOST_BAUD"
+        # No drain: keep the first boot byte. Reopen on every attempt because
+        # an fd from a removed USB adapter will never follow its replacement.
+        setsid timeout --foreground "$REMAINING" stdbuf -o0 tr -d '\000' < "$PORT" >&3 2>&3 &
+        CAP_PID=$!
+        if wait "$CAP_PID"; then READER_STATUS=0; else READER_STATUS=$?; fi
+        CAP_PID=
+        [ "$SECONDS" -lt "$DEADLINE" ] || break
+        printf '\n[cap] disconnected status=%s time=%s; waiting for same port\n' "$READER_STATUS" "$(date -Is)" >&3
+    elif [ "$WAITING" = 0 ]; then
+        printf '\n[cap] waiting port=%s time=%s\n' "$PORT" "$(date -Is)" >&3
+        WAITING=1
+    fi
+    REMAINING=$((DEADLINE - SECONDS))
+    [ "$REMAINING" -gt 0 ] || break
+    DELAY=$RETRY_SECONDS
+    [ "$DELAY" -le "$REMAINING" ] || DELAY=$REMAINING
+    sleep "$DELAY"
+done
 TOTAL_BYTES=$(wc -c < "$LOG" 2>/dev/null || printf 0)
 PAYLOAD_BYTES=$((TOTAL_BYTES - PAYLOAD_BEGIN_BYTES))
 printf 'capture_payload_end\nreader_status=%s\npayload_bytes=%s\n' "$READER_STATUS" "$PAYLOAD_BYTES" >&3
 printf '[cap] finished: reader_status=%s payload_bytes=%s log=%s\n' "$READER_STATUS" "$PAYLOAD_BYTES" "$LOG"
 
-# timeout(124) is an expected bounded capture completion; other reader errors propagate.
-[ "$READER_STATUS" = 0 ] || [ "$READER_STATUS" = 124 ]
+# A deadline is expected, including time spent waiting for reconnection.
+# No serial command is sent or replayed by this capture-only loop.
+exit 0
