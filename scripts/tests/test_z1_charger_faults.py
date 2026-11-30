@@ -123,7 +123,6 @@ def main():
         "Z1_CHR_CON0_VCDT_HV_EN",
         "Z1_CHR_CON0_CSDAC_EN",
         "Z1_CHR_CON0_CHR_EN",
-        "Z1_CHR_CON1_VCDT_HV_EN",
         "Z1_CHR_CON2_VBAT_CV_EN",
         "Z1_CHR_CON2_CS_EN",
         "Z1_CHR_CON3_VBAT_CV_VTH_MASK",
@@ -162,6 +161,10 @@ def main():
         "Z1_BATTERY_PSY_NAME",
     )
     defines = "\n".join(extract_define(source, name) for name in define_names)
+    # Archived pre-fix drivers used this incorrect CON1 alias. Keep them
+    # compilable so the behavioral preservation test exposes the wrong target.
+    if re.search(r"^#define\s+Z1_CHR_CON1_VCDT_HV_EN\b", source, re.MULTILINE):
+        defines += "\n" + extract_define(source, "Z1_CHR_CON1_VCDT_HV_EN")
 
     harness = r'''
 #include <errno.h>
@@ -613,7 +616,16 @@ static void test_enable_master_readback(void)
 		map.master_sticky_mask = sticky[i];
 		CHECK(z1_charger_enable(&chg) == -EIO);
 		CHECK(count_operations(OP_READ, MT6323_CHR_CON0) == 3);
-		CHECK(count_operations(OP_UPDATE, MT6323_CHR_CON0) == 3);
+		{
+			int j, master_writes = 0;
+			for (j = 0; j < map.operation_count && j < MAX_OPERATIONS; j++)
+				if (map.operations[j].kind == OP_UPDATE &&
+				    map.operations[j].reg == MT6323_CHR_CON0 &&
+				    (map.operations[j].mask &
+				     (Z1_CHR_CON0_CSDAC_EN | Z1_CHR_CON0_CHR_EN)))
+					master_writes++;
+			CHECK(master_writes == 3);
+		}
 		CHECK(count_operations(OP_READ, MT6323_CHR_CON8) == 0);
 	}
 
@@ -846,6 +858,28 @@ static void test_watchdog_trigger_writes_repeat(void)
 	CHECK(map.writes[MT6323_CHR_CON13] == c13_writes + 1);
 	CHECK(map.writes[MT6323_CHR_CON15] == c15_writes + 1);
 	puts("PASS watchdog-trigger-writes-repeat-even-when-latched");
+}
+
+static void test_hv_enable_preserves_charger_thresholds(void)
+{
+	struct z1_charger chg;
+	unsigned int initial, old_master;
+
+	/* Both live and inactive LK states, including LV/HV threshold bit 0. */
+	for (initial = 0; initial <= 0xff; initial++) {
+		reset_charger(&chg);
+		old_master = (initial & 1) ?
+			Z1_CHR_CON0_CSDAC_EN | Z1_CHR_CON0_CHR_EN : 0;
+		map.regs[MT6323_CHR_CON0] =
+			BIT(Z1_CHR_CON0_RGS_CHRDET_SHIFT) | old_master;
+		map.regs[MT6323_CHR_CON1] = initial;
+		CHECK(z1_charger_hw_init(&chg) == 0);
+		CHECK(map.regs[MT6323_CHR_CON0] & Z1_CHR_CON0_VCDT_HV_EN);
+		CHECK(map.regs[MT6323_CHR_CON1] == initial);
+		CHECK((map.regs[MT6323_CHR_CON0] &
+			(Z1_CHR_CON0_CSDAC_EN | Z1_CHR_CON0_CHR_EN)) == old_master);
+	}
+	puts("PASS hv-enable-CON0-preserves-CON1-thresholds-and-live-master");
 }
 
 static void test_stopping_blocks_apply(void)
@@ -1305,6 +1339,7 @@ static void test_probe_handoff(void)
 
 int main(void)
 {
+	test_hv_enable_preserves_charger_thresholds();
 	test_watchdog_trigger_writes_repeat();
 #ifdef Z1_HAS_PROBE_HANDOFF
 	test_probe_handoff();
