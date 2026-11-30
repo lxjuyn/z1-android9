@@ -1,0 +1,160 @@
+{
+  "schema_version": 1,
+  "status": "PAUSED_DOCUMENTATION_ONLY",
+  "captured_at_local": "2026-12-01T02:14:14",
+  "timezone": "Asia/Shanghai",
+  "workspace": "/home/lxj/claude/6572",
+  "authority": "Snapshot for handoff; not a deployment manifest or permission to resume",
+  "device_access_this_documentation_round": false,
+  "tests_run_this_documentation_round": false,
+  "known_board_state_is_historical_not_live_read": true,
+  "last_known_board_boot": {
+    "path": "out/r7_boot_hotfix_20261130/boot.img",
+    "sha256": "eee33a8babca3b24035cd42fe07c3d0a0be370d97370fd4c4415e43e7af2d268",
+    "kernel_build_number": 178
+  },
+  "sealed_candidates": {
+    "root": "out/z1_candidates_20261201",
+    "archive": "bridge_backups/products/products_z1_candidates_final_20261201",
+    "manifest": "out/z1_candidates_20261201/manifest.json",
+    "validation": "out/z1_candidates_20261201/validation.json",
+    "base_kernel_commit": "4e88ac1a44be3539e34c480d93d9e91b8fa53f12",
+    "count": 7,
+    "board_tested": false
+  },
+  "repositories": {
+    "fork_linux": {
+      "head_before_document_commit": "4070f949868d173fe4f25e24c5b567f2d0c8fb4f",
+      "branch": "main"
+    },
+    "z1a9_gpt": {
+      "head_before_document_commit": "c748b4f679b5321a704388ba39a27cf3be1a0679",
+      "branch": "work/driver-recovery-20261110-215207"
+    }
+  },
+  "wip_files": [
+    {
+      "path": "fork_linux/drivers/mmc/host/mtk-sd.c",
+      "exists": true,
+      "sha256": "0dbd54765ff1c62b416814e6286ff2faf49077c7a2857a5b0cc21b28950ff242",
+      "bytes": 134474,
+      "validation": "WIP_NOT_COMPILED_NOT_BEHAVIOR_TESTED"
+    },
+    {
+      "path": "fork_linux/drivers/power/supply/z1_charger.c",
+      "exists": true,
+      "sha256": "be528fe0a8c367b1222d03e3528b4c276c7fa21681b6a7363a6352e5d68e321d",
+      "bytes": 36699,
+      "validation": "HOST_TESTS_REPORTED_PASS_NOT_KERNEL_COMPILED"
+    },
+    {
+      "path": "fork_linux/drivers/power/supply/generic-adc-battery.c",
+      "exists": true,
+      "sha256": "12bd08229aa332cbc93d013382d449410b9f121a7b77fba4a642adf7eab9b51c",
+      "bytes": 23048,
+      "validation": "WIP_NOT_TESTED"
+    },
+    {
+      "path": "fork_linux/tools/testing/selftests/mt6572/mmc_lifetime.py",
+      "exists": true,
+      "sha256": "883979ddf6d3852b03497b3eedb2182a34295daa74a57fcb40ddb504eb4fc037",
+      "bytes": 2792,
+      "validation": "WIP_HARNESS_NEEDS_ADAPTATION"
+    },
+    {
+      "path": "z1a9_gpt/scripts/tests/test_z1_charger_faults.py",
+      "exists": true,
+      "sha256": "52f9689226f4a76ee52770e323f321929cee1351ca114fb2c6de1cbfe3bd4fa1",
+      "bytes": 44376,
+      "validation": "21_GROUPS_REPORTED_PASS"
+    },
+    {
+      "path": "z1a9_gpt/scripts/tests/test_z1_charger_safety_latch.py",
+      "exists": true,
+      "sha256": "3999d56aa8da6f6d83df64fd6613380789809d9d890c1b02225f29b4de54bcf8",
+      "bytes": 9093,
+      "validation": "9_GROUPS_REPORTED_PASS"
+    },
+    {
+      "path": "z1a9_gpt/scripts/tests/test_z1_battery_sample_errors.py",
+      "exists": true,
+      "sha256": "227fd2a9d2aafaafb3bbaebf883523dfaad502793c2b51102d876980dd15b302",
+      "bytes": 11057,
+      "validation": "NOT_RUN"
+    },
+    {
+      "path": "z1a9_gpt/wifi/conn_soc_psm/test_wmt_power.py",
+      "exists": true,
+      "sha256": "79c651a61ff301c5f12055ef2679cfca84b2f7679f57f7e6eece029e7e230c1f",
+      "bytes": 17848,
+      "validation": "NOT_RUN_FIXTURE_INCOMPLETE"
+    },
+    {
+      "path": "z1a9_gpt/scripts/storage/z1_prepare_tf_fstab.py",
+      "exists": true,
+      "sha256": "838d25d1e4a6ca9560e55291bf35c1f95c194d4ce095474a563fbec0c29eaff6",
+      "bytes": 3905,
+      "validation": "WIP_NOT_RUN"
+    },
+    {
+      "path": "z1a9_gpt/tests/test_z1_prepare_tf_fstab.py",
+      "exists": true,
+      "sha256": "03d1be620b53c528859b90ad53ed1a9fe3175f58ca79709d4ac1a835f2bb72ca",
+      "bytes": 3783,
+      "validation": "NOT_RUN"
+    },
+    {
+      "path": "out/z1_wmt_power_20261201/work/source/conn_soc/mt6572/mtk_wcn_consys_hw.c",
+      "exists": true,
+      "sha256": "c76cab4f634a50c514c6fff6de86f2ec7d6cec83e73ed6c19298949583146f97",
+      "bytes": 22654,
+      "validation": "WIP_NOT_BUILT"
+    },
+    {
+      "path": "out/z1_wmt_power_20261201/work/source/conn_soc/core/wmt_ctrl.c",
+      "exists": true,
+      "sha256": "681537406b97f2b6fec99d0c35f9c10b823a2d15e9f04c240e54e38ebd52bc25",
+      "bytes": 30203,
+      "validation": "WIP_NOT_BUILT"
+    },
+    {
+      "path": "out/z1_wmt_power_20261201/work/source/conn_soc/core/wmt_core.c",
+      "exists": true,
+      "sha256": "459bca9494028c20c83eddfd75bd2c2b47207d58f347d7265514786225d9b715",
+      "bytes": 80152,
+      "validation": "WIP_NOT_BUILT"
+    }
+  ],
+  "backups": {
+    "session_snapshot": "bridge_backups/session_stop_20261201_020449",
+    "previous_document": "bridge_backups/handoff_expand_20261201_020955",
+    "this_document_before_edit": "bridge_backups/handoff_operational_20261201_021414"
+  },
+  "new_kernel_build_tree": {
+    "path": "out/z1_offline_fixes_20261201/kernel-source",
+    "base_commit": "4070f9498",
+    "wip_changes_copied": false,
+    "compiled": false
+  },
+  "tf_boot_builder_implemented": false,
+  "tf_board_tested": false,
+  "evidence": {
+    "tf": "mainline_recon/tf_offline_20261201/stock_wiring/REPORT.md",
+    "pm": "mainline_recon/fuquan_pm_delta_20261201/PM_DELTA_REVIEW.md",
+    "wmt": "out/z1_wmt_power_20261201/STOP_HANDOFF.txt",
+    "tf_boot_plan": "out/z1_tf_candidate_20261201/handoff.json"
+  },
+  "remaining": [
+    "charger final review/kernel build/board tests/real NTC",
+    "MMC implementation and fault harness completion",
+    "WMT full patchchain/build/tests",
+    "battery fault test execution",
+    "TF precise DT builder and enumeration",
+    "Settings live-page verification",
+    "audio/physical jack/lag/brightness/power reset validation",
+    "cold power-key startup",
+    "GPS fix and MD1 implementation"
+  ],
+  "local_handoff_bundle": "bridge_backups/products/products_z1_pause_handoff_20261201_021458",
+  "local_handoff_tar_gz": "bridge_backups/products/products_z1_pause_handoff_20261201_021458.tar.gz"
+}

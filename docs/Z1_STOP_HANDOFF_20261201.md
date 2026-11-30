@@ -1,5 +1,9 @@
 # Z1 暂停交接（2026-12-01）
 
+> **路径约定与阅读顺序：** `fork_linux/`、`out/`、`mainline_recon/`、`bridge_backups/` 均相对工作区根 `/home/lxj/claude/6572`；裸写的 `docs/`、适配 `scripts/`、`tests/`、`wifi/` 均相对 `z1a9_gpt/`。先看本篇的“本轮保存状态”，再看所接支线；不要一次读完所有旧日志。配套机器索引为 `docs/manifests/Z1_STOP_HANDOFF_STATE_20261201.json`，仅描述暂停状态，不是部署授权或自动执行清单。
+
+> **三分钟恢复摘要：** 当前待处理源码为未验证WIP；最后已知设备#178未被本轮改变；上一轮七份boot已离线封存；本轮没有新增可刷boot。先完成充电/MMC/WMT/电池草稿的测试和review，再做TF。Settings小补丁和已有HAL候选可等用户恢复板测后先验证。复位/冷开机/电池标定/GPS/基带仍未闭环。
+
 用户明确要求：额度将尽，停止新增工作并快速收尾。本轮没有访问设备、没有刷写 boot/system，没有把未验证修改发布为镜像。恢复须以本文与本地文件为准。
 
 ## 会话与上一轮成品
@@ -149,3 +153,116 @@ GPS已有分阶段/限时probe（hot/gps_probe，历史 `products_gps_advance_20
 - 主机pytest如未安装，可定位 `/home/lxj/.cache/uv/archive-v0/` 的pytest/pluggy/packaging/iniconfig/pygments并组合PYTHONPATH；不要直接认定pytest不存在而不跑。Android ARM QEMU若因宿主PID超65535触发bionic限制，已有 user+PID namespace 方案，详见上一轮验证材料。
 - 编译前确认没有别的代理在同树make；新建工作树与固定配置可做隔离，验证输出release仍为 `7.0.0-rc7-z1+`，检查模块依赖/Module.symvers而非只看文件名。产物立刻归档；新的源码、配置、命令、日志、SHA都应入manifest。
 - 下次报告使用“已改未测 / 宿主通过 / 编译通过 / 已打包未刷 / 上板通过”分别标记。对用户仍应明确：全部bug没有修完，TF/GPS/基带也没有实机验收。先交付具体可验证的小结果，不再以大段推测替代修复。
+
+
+## 可直接接手的执行清单与证据索引
+
+### 一、源树与候选的正确配对
+
+| 实验问题 | 比较对 | 固定的其他变量 |
+| --- | --- | --- |
+| 重编本身是否改变行为 | 01 对 00 | 实际DTB/rootfs不变，注意内核构建标识改变 |
+| RTC变化 | 02 对 01 | 相同重编基线、配置、ramdisk |
+| thermal变化 | 03 对 01 | 不同时改CPU cap、保护门限或供电 |
+| HAL变化（原内核） | 05 对 00 | 二者均使用原#178内核；05不能拿01作为纯HAL对照 |
+| HAL变化（组合内核） | 06 对 04 | RTC/thermal内核相同，HAL及所需initrd-end变化 |
+| 新的MMC/充电/WMT等 | 新建单项包对明确基线 | 本轮还没有这些已验收包，不能套旧七包的名称 |
+
+七包构建的内核起点是 `4e88ac1a44be3539e34c480d93d9e91b8fa53f12`；当前源码HEAD `4070f9498` 已含RTC与thermal，直接make当前HEAD无法重现01/02/03各自的变量集合。恢复旧变体请依据原manifest、源文件hash及构建归档，别靠git日期猜。
+
+构建最终boot再验尺寸：01余量88,064字节，其余旧包仅83,968字节。新内建修复、DT节点和ramdisk增加都可能吃掉这点余量；模块单文件变小也不代表boot一定更小。不得通过截断文件、塞进同样6MiB的recovery或删除关键保护来过尺寸闸。
+
+离线验证材料入口：`out/z1_candidates_20261201/validation.json`、`host-regression.log`、`verification/boot-review-result.json`。旧审计中的295/3与候选报告293/3属于不同快照/收集范围，不能挑大数当当前全绿；最终安装器7项、HAL22组/Android路径3组也是独立运行，不能直接加成一个总数。
+
+### 二、任务拆分与完成标准
+
+| 可独立交给代理的范围 | 必须交回的材料 | 进入下一阶段条件 |
+| --- | --- | --- |
+| charger最终代码review | 每条故障分支/锁存清除/BATON检测器/停充失败WDT行为的证据；真实C注入日志 | 宿主通过且目标编译通过，仍标未上板 |
+| MMC request lifetime | 锁序、每个完成出口、旧IRQ/旧timer交错、DMA未停边界、HSQ重入测试 | 唯一完成且不提前unmap；最坏等待有界；TF与eMMC判据分别通过 |
+| 电池采样错误 | 首错/重复错/变码/恢复/无成功样本/长间隔测试，GPIO延期探测保持 | 不因错误虚构0%/健康温度，不把恢复日志当补积分 |
+| WMT底层/上层/测试 | 完整patch链、失败资源余额、引用计数、状态重试、构建日志 | 实际WMT模块成功，不只BTIF；旧草稿无删表残留 |
+| TF DT与打包 | 基于实际#178的精确FDT差分、原厂pin证据、唯一新增控制器 | 新内核已含特例修正；原fstab不变；首轮只枚举 |
+| DSI计数修复 | poweron错误出口与多次完整关启的真实函数测试 | 保留LK需要的常驻引用，不改未知MMIO/电源域 |
+| 实机执行与串口 | 唯一读者、串行命令、现场文件hash、动作时间线、回退结果 | 与用户协调供电/接线；任何传输/回执不确定先取证 |
+
+同文件不得由两个写代理同时编辑。主代理做最终diff与构建集成，review代理只读。局部测试通过立即归档，不必等待所有支线齐活才保存；但是未完成的草稿不能为了“已push”冒充发布版本。
+
+### 三、离线恢复命令参考（本次仅写入文档，没有执行这些测试）
+
+在工作区根目录，先核状态与输入；以下命令不访问串口：
+
+```sh
+cd /home/lxj/claude/6572
+git -C fork_linux status --short
+git -C fork_linux diff --stat
+git -C z1a9_gpt status --short
+cat out/Z1_STOP_LATEST.txt
+python3 mainline_recon/tf_offline_20261201/stock_wiring/verify_stock_wiring.py out/forensic/stock_kernel.bin
+```
+
+准备好pytest环境后，可先对明确支线运行，分别保存日志与退出码：
+
+```sh
+cd /home/lxj/claude/6572/z1a9_gpt
+python3 -m pytest -q scripts/tests/test_z1_charger_faults.py scripts/tests/test_z1_charger_safety_latch.py
+python3 -m pytest -q scripts/tests/test_z1_battery_sample_errors.py
+python3 -m pytest -q tests/test_z1_prepare_tf_fstab.py
+```
+
+MMC的 `fork_linux/tools/testing/selftests/mt6572/mmc_lifetime.py` 已知尚未适配新字段，WMT测试也有未完成fixture，先修测试和实现再运行；不要见测试报编译错就删断言。以上各命令不是“已保证能过”的承诺。先单项再一次相关广回归；不反复跑无关全树测试耗时。
+
+编译新内核的工作树是 `out/z1_offline_fixes_20261201/kernel-source`，当前只有基线和.config，没有本轮草稿。不能在这里直接make就以为新修复已进去。复制前固定待验源码hash，复制后逐项回读，按 `build-baseline.json` 固定build标识；make `ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- zImage dtbs modules`，不设LOCALVERSION。旧全量构建已经验证过的源树/产物不得make clean。
+
+### 四、串口热更新最容易错的环节
+
+1. 抓包脚本是 `z1a9_gpt/scripts/z1_capture_mainline.sh`，根目录同名可能是历史同步副本；先核内容/哈希再选。它使用by-id固定设备、锁文件防并发、断线续写；镜像参数只是主机标注，不是从设备读回的版本证明。
+2. `z1push.sh` 只写串口，从 `Z1LOG` 的追加日志查回执。抓包应是唯一读者；不要另起cat/python串口reader分走数据。使用实际确认的by-id设置Z1DEV，避免tty编号重用；CH340 921600，C3桥主机line coding 115200/UART端921600，不要混用。
+3. 该工具默认普通console用户uid2000，root命令经z1_rootd投递。`--cmd`退出0只表示收到结束标记，仍须检查 `CMD_RC`；`--rootcmd`需要本次回执且 `###RC=0 ###DONE`。不把主机工具exit0等同于设备子命令成功。
+4. 多次命令共享staging的cmd.sh/out.txt，必须串行、唯一token并核对当前请求。超时先查是否已执行、是否新boot、rootd是否存活；不要自动重复一次可能已生效的写入/重启。
+5. 热推顺序是本机hash→上传临时件→设备临时件hash→备份live→保留元数据原子替换→live回读→激活服务→观察功能。任何一步失败都不能跳到“安装完成”。不要在输出噪声中把回显的命令内容误认为它的执行结果。
+6. Settings installer的默认status可先核状态；prepare有192MiB data余量要求，apply目标分区需56MiB。脚本不会自动remount或重启。HAL有三个路径，实际目标见 `hot/audio/manifest.json`；先核谁被进程加载，别只改一个没被用的别名。
+7. 只重启必要服务也可能导致前台或系统行为变化，必须留before/after日志；整机重启后stage会覆盖旧HAL，需再次读hash。验证持久化要用包含载荷的05/06或后续明确新boot，不能默默再次热推掩盖覆盖。
+
+### 五、故障分流与验收矩阵
+
+| 现象 | 首先区分/收集 | 不足以支持结论的证据 | 验收标准 |
+| --- | --- | --- | --- |
+| 音频页打不开 | Activity启动结果、crash/ART VerifyError、live APK hash | APK签名通过/脚本退出0 | 页面反复进入退出、普通/高模式切换、摘要同步与重启后保持 |
+| 亮度一滑黑屏 | UART是否继续、uptime/boot_id是否换、Preloader是否出现、亮度是否为0 | 仅肉眼黑屏或仅max_brightness255 | 正亮度全区间、0/OFF、唤醒分别验证，无额外复位 |
+| 自动关机 | 系统shutdown记录、panic/pstore、Preloader启动原因、供电动作时间 | RGU STA0、OCV减BATSNS、最后一条碰巧是音频log | 明确可重复触发与消除条件，跨正常/离线充电/纯电池场景 |
+| 很卡/刷新低 | 同时取帧间隔、CPU/IO/热区、HWC copy/fence/vsync与后台崩溃 | 显示mode60Hz或一个平均FPS | 同场景对照，长尾帧与负载变化可解释，无功能退化 |
+| 充电检测不准 | CHRDET、master实际状态、WDT间隔、IIO成功样本/年龄 | online=1或TEMP250 | 插拔/LK接管/故障切断/恢复与实际供电一致 |
+| TF不识别 | mmc1 probe→400kHz识别→卡信息→数据错误分层 | 出现sdcard进程（可能只是内部FUSE） | 首先只读枚举容量/CID正确，再单独做授权挂载/读写/插拔 |
+| 纯电池冷启失败 | 真正关机状态、按键事件路径、插电后的启动原因/RTC保存态 | Linux里KEY_POWER正常或休眠能唤醒 | 不插下载线的真实关机后重复冷启；插充电与纯电池分别记录 |
+
+不要预设某次Preloader由硬件欠压、SoC watchdog、充电watchdog或音频唯一触发；充电watchdog设计上先影响充电，是否间接引发VSYS异常是另一个需要测量的链条。现阶段不应通过禁保护、提高CV/电流/温控阈值来“验证稳定性”。
+
+### 六、日志选读路线与历史结论纠偏
+
+这些文件本轮已确认仍在本地；各文件可能跨多次boot，先按Linux banner/Preloader分段，避免把两次启动的电压/uptime拼在一起：
+
+| 日志 | 值得定位的证据/用途 |
+| --- | --- |
+| `mainline_recon/z1_boot_mainline_20261123_184337.log` | 旧#169 tinyplay/解锁音效隔离；作为历史触发证据，不替代#178现场 |
+| `mainline_recon/z1_boot_mainline_20261130_134743.log` | #175启动/桌面附近复位、低电UI、电源与VCN28告警；关注实际采样序列 |
+| `mainline_recon/z1_boot_mainline_20261130_140301.log` | 解锁后Preloader、后续充电模式；分开正常Android与charger启动 |
+| `mainline_recon/z1_boot_mainline_20261130_143730.log` | 已见PCM RUNNING、system_server退出、离线充电复位等不同阶段，推翻“每次只能是首次播放”的过强归因 |
+| `mainline_recon/z1_boot_mainline_20261130_232635.log` | 最后已知#178，验证真实DT/背光/HWC/频率/在线状态；没有已确认系统suspend |
+
+对二进制夹杂UART日志用 `rg -a -n`，关键词限定文件、限定输出，避免扫描大型单行GitHub JSON/所有镜像。记录主机抓包时间、连接编号和内核uptime；捕获开始晚不等于设备之前无错误。pstore为空不能排除突然掉电或尚未保存的故障。
+
+Gemini/GPT历史工作复盘优先 `docs/Z1_RESUME_AUDIT_20261130.md` 和实际#178反解：已修改源码、已编模块、已入包、已写板、已运行是五种不同状态。旧长对话里“全部修复/彻底解决”需以文件hash与实机证据重新判定，不继承结论措辞。旧温控审计描述未修代码，后续4070f9498已修；旧电池每轮1%描述也不能覆盖已合的四轮低压确认。
+
+### 七、给下一模型的可复制起始任务
+
+> 工作区是 `/home/lxj/claude/6572`。先读脱敏规则与 `z1a9_gpt/docs/Z1_STOP_HANDOFF_20261201.md`、配套状态JSON。用户此前要求暂停；只有明确恢复后才执行修复。不要改旧封存包或整树清理。读取两仓status/diff与WIP备份，先确认源文件hash。恢复离线时优先完成charger/MMC/WMT/电池未验证草稿，按实际函数测试、独立review、ARM编译、单项候选顺序推进；TF先枚举保持fstab不变。设备可用时先小包修Settings音频页并确认实际加载，再单变量查音频/亮度/卡顿/供电。不要把参考FuQuan代码直接替换本地架构，也不要声称所有bug已修。报告每项证据等级、未完成边界和下一次最小可判实验。
+
+配套JSON记录关键源码和脚本的当前SHA、最后已知设备基线、已封存候选入口及未完成项；若与文件不一致，说明交接后有人继续编辑，应先看diff，不得用JSON覆盖现文件。
+
+
+## 本地交接材料包（用于转交，不是刷机包）
+
+`bridge_backups/products/products_z1_pause_handoff_20261201_021458`，同名 `.tar.gz` 为便携副本。包含本文、机器索引、13份当前WIP源码/测试副本、既有暂停diff、TF/PM报告及旧候选manifest/验证索引；不含boot/system镜像，也不代表WIP通过验证。包内 `SHA256SUMS` 可核完整性，`README.txt` 标明禁止直接部署。
+
+GitHub只推送文档与状态索引，未上传本地日志、WIP代码或材料包。新模型若不共享此工作区，须由用户提供材料包/所需日志；仅克隆公开仓库不能假定拿到了本文所列的本地未提交代码。包不包括完整串口日志与原厂内核，后续需要时按原路径/hash另取。
