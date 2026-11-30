@@ -42,7 +42,10 @@
 #   Z1_KEEP_ECHO=1 to keep remote shell echo enabled (default 0)
 #   Z1B64CHARS (default 400)          Z1CHUNK_LINES (default 8)
 #   Z1CHUNK_SLEEP (default 0.05)      Z1POLL (default 0.2)
+#   Z1SEND_BYTES=4 Z1SEND_SLEEP=0.02 Z1LINE_SLEEP=0.05 (conservative pacing)
 #   Z1PUSH_TIMEOUT (override the computed heredoc timeout)
+#   Z1_RESTORE_ECHO=1 restores interactive echo after a successful request;
+#     default 0 keeps the normalized console ready for repeated automation.
 #
 # The real device is NEVER touched in --dry-run mode.
 # ---------------------------------------------------------------------------
@@ -58,10 +61,15 @@ B64CHARS=${Z1B64CHARS:-400}
 CHUNK_LINES=${Z1CHUNK_LINES:-8}
 CHUNK_SLEEP=${Z1CHUNK_SLEEP:-0.05}
 POLL=${Z1POLL:-0.2}
+SEND_BYTES=${Z1SEND_BYTES:-4}
+SEND_SLEEP=${Z1SEND_SLEEP:-0.02}
+LINE_SLEEP=${Z1LINE_SLEEP:-0.05}
 MODE=0644
 RETRIES=1
 WAIT=30
 KEEP_ECHO=${Z1_KEEP_ECHO:-0}
+# Keep automation in the normalized, echo-free console mode between requests.
+RESTORE_ECHO=${Z1_RESTORE_ECHO:-0}
 DRYRUN=0
 FD_OPEN=0
 ECHO_OFF=0
@@ -109,6 +117,14 @@ Environment:
   Z1CHUNK_SLEEP   pause between chunks, seconds   (default 0.05)
   Z1POLL          capture-log poll interval       (default 0.2)
   Z1PUSH_TIMEOUT  override the computed heredoc timeout
+  Z1SEND_BYTES    bytes per serial write (default 4, range 1..64)
+  Z1SEND_SLEEP    sleep between writes (default 0.02 seconds)
+  Z1LINE_SLEEP    sleep after each line (default 0.05 seconds)
+
+Commands are checksum-verified before dispatch, then dispatched only once.
+Only safe handshakes and completed uploads with bad checksums are retried.
+--cmd prints CMD_RC and warns on failure; its exit 0 means receipt only.
+--rootcmd requires this request's receipt and ###RC=0 ###DONE for success.
 
 The capture file must be produced by a reader that only appends:
   stty -F /dev/ttyUSB0 921600 raw -echo
@@ -120,8 +136,8 @@ USAGE
 
 cleanup() {
     local rc=$?
-    if [ "$FD_OPEN" = 1 ] && [ "$ECHO_OFF" = 1 ]; then
-        printf '%s\n' 'stty echo -iuclc -istrip -ixon -ixoff icrnl' >&3 2>/dev/null || true
+    if [ "$RESTORE_ECHO" = 1 ] && [ "$rc" = 0 ] && [ "$FD_OPEN" = 1 ] && [ "$ECHO_OFF" = 1 ]; then
+        printf '%s\n' 'stty echo -inlcr -igncr icrnl -iuclc -istrip -ixon -ixoff' >&3 2>/dev/null || true
     fi
     if [ "$FD_OPEN" = 1 ]; then exec 3>&- 2>/dev/null || true; fi
     FD_OPEN=0
@@ -135,7 +151,7 @@ trap on_signal INT TERM HUP
 
 new_tag() {
     # Each command substitution has its own Bash PID, even within one second.
-    printf 'z1t%sp%s' "$(date +%s)" "$BASHPID"
+    printf 'z1t%sp%s' "$(date +%s%N)" "$BASHPID"
 }
 
 log_size() { local n; n=$(wc -c < "$LOG" 2>/dev/null | tr -d ' '); printf '%s' "${n:-0}"; }
@@ -144,30 +160,30 @@ send_line() {
     local LC_ALL=C line=$1
     [ "$FD_OPEN" = 1 ] || die "internal: serial fd is not open"
     # Leave time for the interactive mksh line editor to consume large writes.
-    while [ "${#line}" -gt 16 ]; do
-        printf '%s' "${line:0:16}" >&3 2>/dev/null || die "write to ${DEV} failed (serial gone?)"
-        line=${line:16}
-        sleep 0.01
+    while [ "${#line}" -gt "$SEND_BYTES" ]; do
+        printf '%s' "${line:0:SEND_BYTES}" >&3 2>/dev/null || die "write to ${DEV} failed (serial gone?)"
+        line=${line:SEND_BYTES}
+        sleep "$SEND_SLEEP"
     done
     printf '%s\n' "$line" >&3 2>/dev/null || die "write to ${DEV} failed (serial gone?)"
-    sleep 0.03
+    sleep "$LINE_SLEEP"
 }
 
 # Extract the text between the unique <tag>_BEGIN / <tag>_END output markers
 # from stdin.  Marker lines may carry a shell prompt in front of them, so the
-# test is "line ends with the marker" rather than an exact match.  The echoed
-# command line cannot match: the commands are sent as "T=<tag>;
-# echo ${T}_BEGIN", so an echoed line contains the literal "${T}_BEGIN".
+# historical console prompt is allowed, but arbitrary echoed command prefixes
+# are not. Online output adds a newline so wait_end_marker requires a complete,
+# standalone marker rather than matching a substring in command echo.
 extract_stream() {
     awk -v b="${1}_BEGIN" -v e="${1}_END" '
         { sub(/\r$/, "") }
         !inblk {
-            if (length($0) >= length(b) && substr($0, length($0) - length(b) + 1) == b) {
+            if ($0 == b || $0 ~ ("^console:[^\r\n]* [#$] " b "$")) {
                 inblk = 1; out = ""; next
             }
         }
         inblk {
-            if (length($0) >= length(e) && substr($0, length($0) - length(e) + 1) == e) {
+            if ($0 == e || $0 ~ ("^console:[^\r\n]* [#$] " e "$")) {
                 done = 1; exit
             }
             out = out $0 "\n"
@@ -198,7 +214,12 @@ wait_end_marker() {
     local tag=$1 tmo=$2 off=$3 deadline
     deadline=$(( $(date +%s) + tmo ))
     while : ; do
-        if grep -a -q -- "${tag}_END" < <(tail -c +$(( off + 1 )) "$LOG" 2>/dev/null); then
+        if [ "$(log_size)" -lt "$off" ]; then
+            note "capture log was truncated; refusing stale receipt"
+            return 1
+        fi
+        if tail -c +$(( off + 1 )) "$LOG" 2>/dev/null |
+            awk -v end="${tag}_END" '{ sub(/\r$/, ""); if ($0 == end) found=1 } END { exit !found }'; then
             return 0
         fi
         [ "$(date +%s)" -ge "$deadline" ] && return 1
@@ -214,8 +235,16 @@ set_remote_echo() {
     [ "$setting" = -echo ] && ECHO_OFF=1
     # Android stty flushes queued input and can enable uppercase folding.
     # Wait for the setting to take effect before sending case-sensitive data.
-    send_line "T=${tag}; stty ${setting} -iuclc -istrip -ixon -ixoff icrnl && echo \${T}_END"
-    wait_end_marker "$tag" 6 "$off" || die "no confirmation for remote stty ${setting}"
+    local attempt=0
+    while :; do
+        tag=$(new_tag)
+        off=$(log_size)
+        send_line "T=${tag}; set +o emacs; set +o vi; stty ${setting} -inlcr -igncr icrnl -iuclc -istrip -ixon -ixoff && printf '\n%s_END\n' \"\$T\""
+        wait_end_marker "$tag" 6 "$off" && break
+        attempt=$((attempt + 1))
+        [ "$attempt" -le "$RETRIES" ] || die "no confirmation for remote stty ${setting}"
+        note "retry safe echo handshake ${attempt}/${RETRIES}"
+    done
     [ "$setting" = echo ] && ECHO_OFF=0
     return 0
 }
@@ -244,19 +273,22 @@ prepare_device() {
 send_marker_block() {
     local tag=$1 body=$2 tmo=$3 label=${4:-command} off out line
     off=$(log_size)
-    send_line "T=${tag}; echo \${T}_BEGIN"
+    send_line "T=${tag}; printf '\\n%s_BEGIN\\n' \"\$T\""
     if [ -n "$body" ]; then
         while IFS= read -r line; do
             send_line "$line"
         done <<< "$body"
     fi
-    send_line 'echo ${T}_END'
+    send_line 'printf "\n%s_END\n" "$T"'
     if ! wait_end_marker "$tag" "$tmo" "$off"; then
-        die "no ${tag}_END after ${tmo}s (${label}): device shell not reachable or the command hung.
-  Check: board powered on, console shell prompt 'console:/ \$ ' in ${LOG},
-         ${DEV} at ${BAUD} 8N1, and that Z1LOG capture is running."
+        note "no ${tag}_END after ${tmo}s (${label}); execution state unknown, not replaying"
+        return 1
     fi
-    out=$(tail -c +$(( off + 1 )) "$LOG" 2>/dev/null | extract_stream "$tag" | filter_kernel)
+    out=$(tail -c +$(( off + 1 )) "$LOG" 2>/dev/null | extract_stream "$tag") || {
+        note "invalid/incomplete ${label} receipt; execution state unknown, not replaying"
+        return 1
+    }
+    out=$(printf '%s\n' "$out" | filter_kernel)
     printf '%s\n' "$out"
 }
 
@@ -274,7 +306,7 @@ capture_block() {
 send_lines_file() {  # paced upload of one line per row
     local n=0 line
     while IFS= read -r line || [ -n "$line" ]; do
-        printf '%s\n' "$line" >&3 2>/dev/null || die "write to ${DEV} failed during upload"
+        send_line "$line"
         n=$((n + 1))
         if [ $((n % CHUNK_LINES)) -eq 0 ]; then sleep "$CHUNK_SLEEP"; fi
     done < "$1"
@@ -286,13 +318,13 @@ upload_heredoc() {
     tag=$(new_tag)
     off=$(log_size)
     # mksh needs a writable directory for its own heredoc temporary file.
-    send_line "export TMPDIR=${STAGE}; T=${tag}; echo \${T}_BEGIN"
+    send_line "export TMPDIR=${STAGE}; T=${tag}; printf '\\n%s_BEGIN\\n' \"\$T\""
     send_line "cat > ${rpath} <<'${term}'"
     send_lines_file "$lines"
     send_line "$term"
     send_line 'rc=$?'
     send_line 'printf "\n%s_UPLOAD_RC=%s\n" "$T" "$rc"'
-    send_line 'echo ${T}_END'
+    send_line 'printf "\n%s_END\n" "$T"'
     if ! wait_end_marker "$tag" "$tmo" "$off"; then
         die "heredoc upload did not finish within ${tmo}s (${label})
   Either the board console stalled or a base64 line was lost.
@@ -302,9 +334,29 @@ upload_heredoc() {
     [ "$(field_of "$out" "${tag}_UPLOAD_RC")" = 0 ] || die "device could not write ${rpath} (${label})"
 }
 
+# Retrying a fully received but corrupt temporary file cannot execute it.
+# Unknown heredoc completion is NOT retried: the shell may still consume input.
+verified_script_upload() {
+    local file=$1 remote=$2 sha=$3 attempt=0 term=Z1SCRIPT_EOF
+    while grep -F -x -q -- "$term" "$file"; do term="${term}X"; done
+    while :; do
+        upload_heredoc "$remote" "$file" "$term" 30 "unexecuted script"
+        capture_block "printf '\\n'; sha256sum ${remote}" 15 "verify unexecuted script"
+        [ "$(hash_of "$CAPTURED")" = "$sha" ] && return 0
+        attempt=$((attempt + 1))
+        [ "$attempt" -le "$RETRIES" ] || die "script checksum mismatch; command was not dispatched"
+        note "retry corrupt unexecuted script ${attempt}/${RETRIES}"
+    done
+}
+
 # ping_device <timeout_s>
 ping_device() {
-    capture_block 'true' "$1" ping
+    local attempt=0
+    while ! send_marker_block "$(new_tag)" 'true' "$1" ping >/dev/null; do
+        attempt=$((attempt + 1))
+        [ "$attempt" -le "$RETRIES" ] || die "safe handshake failed after $((RETRIES + 1)) attempts"
+        note "retry safe ping ${attempt}/${RETRIES}"
+    done
 }
 
 validate_name() {
@@ -331,7 +383,7 @@ run_cmd() {
         printf '  serial dev   %s @ %s (not opened)\n' "$DEV" "$BAUD"
         printf '  capture log  %s\n' "${LOG:-<unset>}"
         printf '  timeout      %ss\n' "$tmo"
-        printf '  lines to send:\n'
+        printf '  checksum-verified script to source once (not replayed after dispatch):\n'
         printf '    T=<tag>; echo ${T}_BEGIN\n'
         printf '%s\n' "$cmd" | sed 's/^/    /'
         printf '    echo ${T}_END\n'
@@ -340,14 +392,36 @@ run_cmd() {
     prepare_device
     ping_device 6
     set_remote_echo -echo
-    send_marker_block "$(new_tag)" "$cmd" "$tmo" "cmd"
-    set_remote_echo echo
+    local tag out remote_rc script_file script_sha remote_script
+    tag=$(new_tag)
+    TMPD=${TMPD:-$(mktemp -d "${TMPDIR:-/tmp}/z1push.XXXXXX")}
+    script_file=$TMPD/shellcmd.sh
+    printf '%s\n' "$cmd" > "$script_file" || die "cannot stage command"
+    script_sha=$(sha256sum -- "$script_file") || die "cannot hash command"
+    script_sha=${script_sha%% *}
+    remote_script=${STAGE}/${tag}.shellcmd.tmp
+    send_marker_block "$(new_tag)" "mkdir -p ${STAGE} && echo MKDIR_OK" 15 "mkdir" >/dev/null || return 1
+    verified_script_upload "$script_file" "$remote_script" "$script_sha"
+    # Source the checked bytes once in the same console shell, preserving its
+    # working-directory/environment semantics. No retry after this dispatch.
+    out=$(send_marker_block "$tag" ". ${remote_script}
+Z1_CMD_RC=\$?
+printf '\\n%s_CMD_RC=%s\\n' \"\$T\" \"\$Z1_CMD_RC\"" "$tmo" "cmd") || return 1
+    printf '%s\n' "$out"
+    remote_rc=$(field_of "$out" "${tag}_CMD_RC")
+    case "$remote_rc" in
+        0) ;;
+        ''|*[!0-9]*) note "WARN: command receipt lacks valid CMD_RC; transport completion is not execution success" ;;
+        *) note "WARN: remote command exited ${remote_rc}; --cmd exit 0 means receipt only" ;;
+    esac
+    if [ "$RESTORE_ECHO" = 1 ]; then set_remote_echo echo; fi
 }
 
 # ---------------------------------------------------------------------------
 # --rootcmd
 run_rootcmd() {
-    local body=$1 tmo=$2 plan script_tmp script_sha
+    local body=$1 tmo=$2 plan script_tmp script_sha receipt
+    receipt=$(new_tag)
     plan="upload cmd.sh.tmp (heredoc), mv it to cmd.sh, wait for ###DONE, cat out.txt"
     if [ "$DRYRUN" = 1 ]; then
         printf 'Z1 --rootcmd plan (dry run, nothing is sent)\n'
@@ -364,7 +438,7 @@ run_rootcmd() {
 
     TMPD=${TMPD:-$(mktemp -d "${TMPDIR:-/tmp}/z1push.XXXXXX")}
     script_tmp=$TMPD/rootcmd.sh
-    printf '%s\n' "$body" > "$script_tmp" || die "cannot write ${script_tmp}"
+    { printf "printf '%%s\\n' '%s_ROOT_RECEIPT'\n" "$receipt"; printf '%s\n' "$body"; } > "$script_tmp" || die "cannot write ${script_tmp}"
     script_sha=$(sha256sum -- "$script_tmp") || die "cannot hash ${script_tmp}"
     script_sha=${script_sha%% *}
 
@@ -373,14 +447,9 @@ run_rootcmd() {
     set_remote_echo -echo
 
     # make sure the stage directory exists before the heredoc
-    send_marker_block "$(new_tag)" "mkdir -p ${STAGE} && echo MKDIR_OK" 15 "mkdir" >/dev/null
+    send_marker_block "$(new_tag)" "mkdir -p ${STAGE} && echo MKDIR_OK" 15 "mkdir" >/dev/null || return 1
 
-    local term=Z1ROOT_EOF
-    while grep -F -x -q -- "$term" "$script_tmp"; do term="${term}X"; done
-    local htimeout=$(( 20 + $(wc -c < "$script_tmp") / 8000 ))
-    upload_heredoc "$STAGE/cmd.sh.tmp" "$script_tmp" "$term" "$htimeout" "root script"
-    capture_block "printf '\n'; sha256sum ${STAGE}/cmd.sh.tmp" 15 "verify root script"
-    [ "$(hash_of "$CAPTURED")" = "$script_sha" ] || die "root script checksum mismatch; command was not dispatched"
+    verified_script_upload "$script_tmp" "$STAGE/cmd.sh.tmp" "$script_sha"
 
     # Install atomically, then wait on-device for the daemon to finish.
     local wait_loops=$(( tmo + 30 ))
@@ -391,7 +460,7 @@ rm -f ${STAGE}/out.txt
 mv -f ${STAGE}/cmd.sh.tmp ${STAGE}/cmd.sh; echo MV_CMD_RC=\$?
 i=0
 while [ \$i -lt ${wait_loops} ]; do
-  if [ -f ${STAGE}/out.txt ] && grep -q '###DONE' ${STAGE}/out.txt; then break; fi
+  if [ -f ${STAGE}/out.txt ] && grep -q '^${receipt}_ROOT_RECEIPT$' ${STAGE}/out.txt && grep -q '^###RC=[0-9][0-9]* ###DONE$' ${STAGE}/out.txt; then break; fi
   sleep 1; i=\$((i+1))
 done
 echo "WAITED=\$i"
@@ -401,12 +470,15 @@ EOF
     capture_block "$body2" $(( wait_loops + 30 )) "rootcmd"
     printf '%s\n' "$CAPTURED"
 
-    set_remote_echo echo
+    if [ "$RESTORE_ECHO" = 1 ]; then set_remote_echo echo; fi
 
-    case "$CAPTURED" in
-        *'###DONE'*) return 0 ;;
-        *) note "FAIL: out.txt never contained ###DONE (is the z1_rootd service running? check: z1push.sh --cmd 'dmesg | grep z1rootd')"; return 1 ;;
-    esac
+    local root_rc
+    root_rc=$(printf '%s\n' "$CAPTURED" | sed -n 's/^###RC=\([0-9][0-9]*\) ###DONE$/\1/p' | tail -n 1)
+    if [ "$(field_of "$CAPTURED" MV_CMD_RC)" = 0 ] &&
+        printf '%s\n' "$CAPTURED" | grep -F -x -q "${receipt}_ROOT_RECEIPT" &&
+        [ "$root_rc" = 0 ]; then return 0; fi
+    note "FAIL: root command RC=${root_rc:-missing}; dispatched command is not retried"
+    return 1
 }
 
 # ---------------------------------------------------------------------------
@@ -477,7 +549,7 @@ run_push() {
     prepare_device
     ping_device 6
     set_remote_echo -echo
-    send_marker_block "$(new_tag)" "mkdir -p ${STAGE} && echo MKDIR_OK" 15 "mkdir" >/dev/null
+    send_marker_block "$(new_tag)" "mkdir -p ${STAGE} && echo MKDIR_OK" 15 "mkdir" >/dev/null || return 1
 
     local tmo=${Z1PUSH_TIMEOUT:-$(( 20 + b64size / 8000 ))}
     local attempt=1 max=$(( RETRIES + 1 ))
@@ -514,7 +586,7 @@ printf '\nDEC_RC=%s\n' \"\$?\"; sha256sum \"\$f.new\"; wc -c < \"\$f.new\"" 60 "
     done
 
     if [ "$ok" != 1 ]; then
-        set_remote_echo echo
+        if [ "$RESTORE_ECHO" = 1 ]; then set_remote_echo echo; fi
         die "FAIL: could not transfer ${src} -> ${rbase} after ${max} attempt(s)"
     fi
 
@@ -528,7 +600,7 @@ rm -f \"\$f.b64\"" 30 "install ${name}"
     mv_rc=$(field_of "$out" MV_RC)
     fin_sha=$(hash_of "$out")
 
-    set_remote_echo echo
+    if [ "$RESTORE_ECHO" = 1 ]; then set_remote_echo echo; fi
 
     if [ "${mv_rc:-?}" != 0 ] || [ "$fin_sha" != "$sha" ]; then
         printf '%s\n' "$out" | sed 's/^/  /' >&2
@@ -577,6 +649,11 @@ done
 
 case "${RETRIES:-x}" in ''|*[!0-9]*) die "--retries must be a number" ;; esac
 case "${WAIT:-x}" in ''|*[!0-9]*) die "--wait must be a number" ;; esac
+case "$SEND_BYTES" in ''|*[!0-9]*) die "Z1SEND_BYTES must be 1..64" ;; esac
+[ "$SEND_BYTES" -ge 1 ] && [ "$SEND_BYTES" -le 64 ] || die "Z1SEND_BYTES must be 1..64"
+for delay in "$SEND_SLEEP" "$LINE_SLEEP"; do
+    [[ "$delay" =~ ^[0-9]+([.][0-9]+)?$ ]] || die "send delays must be nonnegative seconds"
+done
 case "$B64CHARS" in ''|*[!0-9]*) die "Z1B64CHARS must be a number" ;; esac
 [ "$B64CHARS" -ge 10 ] && [ "$B64CHARS" -le 1000 ] || die "Z1B64CHARS must be 10..1000 (line buffer safety)"
 
