@@ -18,7 +18,12 @@
 #define OLD_MODE     BIT(15)
 #define MEMORY_MODE  BIT(5)
 #define RANDOM_MODE  BIT(6)
-#define LEVELS       6 /* R7 lights HAL uses the existing six-step LED range. */
+/* The lights HAL scales Android luminance by max_brightness / 255 with
+ * integer truncation. A six-step range turns luminance 1..42 into OFF.
+ * Keep the Android range here; fifo_data() rounds every nonzero request up
+ * to at least one factory pulse without exceeding the factory duty.
+ */
+#define LEVELS       255
 
 struct z1_bl {
 	struct led_classdev led;
