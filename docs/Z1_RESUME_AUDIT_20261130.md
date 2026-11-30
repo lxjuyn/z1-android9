@@ -99,3 +99,17 @@
 `mainline_recon/readback_r7_boot_hotfix_20261130.log` 记录 rc0，读回 6,291,456 B；前 6,207,488 B 与新 boot **逐字节一致**（SHA `eee33a8b…`），完整分区 SHA `16ca9ec15451d35d7a2ef744b195bef04c4f4027a8d07184deea7e7971238e2d`。完整读回、日志及 `BOARD_FLASH_VERIFICATION.json` 已同步归档。**system 未刷写。** 此时状态为 `FLASH_READBACK_VERIFIED_BOOT_PENDING`，已通知用户拔电脑下载线，保留 UART 和普通充电器后启动。
 
 原 capture 达到 3600 秒前已交接为新进程，后续唯一 UART capture 为 `mainline_recon/z1_boot_mainline_20261130_232635.log`（7200 秒）。后续设备版本以该日志的 Linux version 为准。
+
+## 23:34 最终现场：新版本仍复位，用户宿舍停电
+
+实际已启动 `#178 SMP Mon Nov 30 23:17:45`（新日志661行）。这是新 boot 已运行的证据，但不是全部问题验收。
+
+- 初始 CHR_CON0=0x0001、online=0，所以本次是未检测外部输入的启动；正常走 disable 分支，不应拿它检验在线 LK handoff 是否保充。
+- 本次 seed77%，OCV4046mV、BATSNS3476mV；151.95秒时串口 root 读到3416000uV、capacity76、USB online0/status Discharging。单次端压不是4轮连续后台低压均值，不能直接声称新收敛逻辑失效；但76%不能视为已校准的剩余可用电量。BATSNS/ADC8校准与真实带载能力均仍需验证。
+- 28秒已看到 `/d/wakeup_sources` 可读、sw_sync权限666；34秒16个音频模块零失败装载。stage记录已从ramdisk更新两音频模块至新SHA。root实读PWM max_brightness=255、brightness102，以及/vendor HWC文件 SHA e72f…、composer service running。尚无实际亮度滑动、HWC maps/配对FPS或音量页成功打开的验收。
+- 旧 uppercase/普通heredoc协议在真实板上的casefold/输入异常仍会失败；新增 `scripts/z1deploy/z1_uart_hex.py`（`2159c39`）用小写hex、逐块SHA、整行nonce和单次dispatch，已真实执行shell及root请求。root预检的APK是预期a9f8…基底，unzip和旧z1_b32可用且SHA吻合。
+- 随后的6366B补丁上传在请求完成前失去回执。**没有开始APK安装，Settings仍旧版a9f8…；音量页修复仅主机验证，不得写成已在板修好。** 已停止且不重放失去回执的请求。
+- 本次最后连续内核输出为 `[180.346106] soft_limit_in_bytes ...`，紧接PWRAP/Preloader，再见RGU STA0与Unknown boot/pl_power_off。没有正常Android关机、kernel panic或已完成boot_completed证据。该重启发生在正常系统服务/无线启动期；不能仍只认定解锁音频根因，也不能只凭端压断定电池损坏。
+- 用户随后明确宿舍停电、无法接充电器。已停止所有刷写和负载测试，确认无mtk写进程或UART命令writer残留；仅保留被动capture。不要催反复纯电池开机。电源恢复后的优先项是供电受控A/B与电量校准/采样，再部署小APK补丁、验证页面与性能；无需重刷system。
+
+交接结论：boot写入/读回以及新版本运行已证；若干源码缺陷已修并推送；**自发复位、纯电池冷按键启动、电池/充电校准和稳定性、音量页板验与滑动流畅度仍未完成。** 此处不把供电、驱动或硬件中的任意一项当作已证明的最终根因。
