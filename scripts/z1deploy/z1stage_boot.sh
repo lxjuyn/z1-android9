@@ -617,12 +617,31 @@ fi
 #     no /proc/wakelocks, and /d is only created once init has mounted
 #     debugfs, so system_server can hit the window and die (that is what makes
 #     SystemUI ANR/restart "for no reason").  Create and open it up here.
-[ -e /d ] || ln -s /sys/kernel/debug /d 2>/dev/null
+ensure_debugfs() {
+    [ -e /d ] || ln -s /sys/kernel/debug /d 2>/dev/null
+    if [ ! -e /sys/kernel/debug/wakeup_sources ] && [ ! -e /sys/kernel/debug/sync/sw_sync ]; then
+        /system/bin/mkdir -p /sys/kernel/debug 2>/dev/null
+        /system/bin/mount -t debugfs none /sys/kernel/debug 2>/dev/null
+    fi
+    [ -d /sys/kernel/debug ] && $CHMOD 0755 /sys/kernel/debug 2>/dev/null
+    [ -d /sys/kernel/debug/sync ] && $CHMOD 0755 /sys/kernel/debug/sync 2>/dev/null
+    [ -e /sys/kernel/debug/wakeup_sources ] && $CHMOD 0644 /sys/kernel/debug/wakeup_sources 2>/dev/null
+    if [ -e /sys/kernel/debug/sync/sw_sync ]; then
+        # sw_sync creates the file 0600 root; the composer runs as `system`.
+        $CHMOD 0666 /sys/kernel/debug/sync/sw_sync 2>/dev/null
+    fi
+}
+
+ensure_debugfs
 if [ -e /sys/kernel/debug/wakeup_sources ]; then
-    chmod 0644 /sys/kernel/debug/wakeup_sources 2>/dev/null
     log "smooth: /d/wakeup_sources ready ($(ls -l /sys/kernel/debug/wakeup_sources 2>/dev/null | cut -d' ' -f1))"
 else
     log "smooth: /sys/kernel/debug/wakeup_sources missing"
+fi
+if [ -e /sys/kernel/debug/sync/sw_sync ]; then
+    log "debugfs mounted, sw_sync available (mode $(ls -l /sys/kernel/debug/sync/sw_sync 2>/dev/null | cut -c1-10))"
+else
+    log "sw_sync not available (debugfs mount failed or CONFIG_SW_SYNC=n); fences stay -1"
 fi
 
 # (b) The diagnostic relays are pure overhead while the user is using the
@@ -796,24 +815,7 @@ else
     log "fb0: ${FB_SYS} not present yet (drm fbdev not registered); fallback node not created"
 fi
 
-# --- 2c. debugfs (optional) -------------------------------------------------
-# sw_sync (CONFIG_SW_SYNC) exposes <debugfs>/sync/sw_sync; the HWC2 HAL uses it
-# for release fences when debug.z1.hwc.fences=1.  Android's init.rc never mounts
-# debugfs on this image, so do it here.  Failure is harmless.
-if [ -e /sys/kernel/debug/sync/sw_sync ]; then
-    $CHMOD 0666 /sys/kernel/debug/sync/sw_sync 2>/dev/null
-fi
-if [ ! -e /sys/kernel/debug/sync/sw_sync ]; then
-    /system/bin/mkdir -p /sys/kernel/debug 2>/dev/null
-    /system/bin/mount -t debugfs none /sys/kernel/debug 2>/dev/null
-    if [ -e /sys/kernel/debug/sync/sw_sync ]; then
-        # sw_sync creates the file 0600 root; the composer runs as `system`.
-        $CHMOD 0666 /sys/kernel/debug/sync/sw_sync 2>/dev/null
-        log "debugfs mounted, sw_sync available (mode $(ls -l /sys/kernel/debug/sync/sw_sync 2>/dev/null | cut -c1-10))"
-    else
-        log "sw_sync not available (debugfs mount failed or CONFIG_SW_SYNC=n); fences stay -1"
-    fi
-fi
+# --- 2c. debugfs (handled early in ensure_debugfs before smoothness/composer) -
 
 
 
