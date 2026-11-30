@@ -46,7 +46,7 @@ class CapabilityPolicyTest(unittest.TestCase):
         self.assertEqual(len(inputs), 1)
         capture = inputs[0]
         self.assertEqual(capture.get("name"), "primary input")
-        self.assertEqual(capture.get("flags"), "AUDIO_INPUT_FLAG_PRIMARY")
+        self.assertIsNone(capture.get("flags"))
         profiles = capture.findall("./profile")
         self.assertEqual(len(profiles), 1)
         self.assertEqual(profiles[0].get("format"), "AUDIO_FORMAT_PCM_16_BIT")
@@ -89,7 +89,7 @@ class CapabilityPolicyTest(unittest.TestCase):
             if item.text
         ]
         self.assertEqual(len(attached), len(set(attached)))
-        self.assertEqual(attached, ["Speaker", "Earpiece"])
+        self.assertEqual(attached, ["Speaker", "Earpiece", "Built-In Mic"])
         self.assertEqual(self.root.findtext("./defaultOutputDevice"), "Speaker")
 
         mix_ports = {
@@ -100,35 +100,50 @@ class CapabilityPolicyTest(unittest.TestCase):
             p.get("tagName"): p
             for p in self.root.findall("./devicePorts/devicePort")
         }
+        output_devices = {
+            name for name, p in devices.items()
+            if not (p.get("type") or "").startswith("AUDIO_DEVICE_IN_")
+        }
+        input_devices = {
+            name for name, p in devices.items()
+            if (p.get("type") or "").startswith("AUDIO_DEVICE_IN_")
+        }
+        input_mix_ports = {
+            name for name, p in mix_ports.items() if p.get("role") == "sink"
+        }
+        output_mix_ports = {
+            name for name, p in mix_ports.items() if p.get("role") == "source"
+        }
+
         routes = self.root.findall("./routes/route")
-        self.assertEqual(len(routes), len(devices))
+        expected_sinks = output_devices | input_mix_ports
+        self.assertEqual(len(routes), len(expected_sinks))
         route_sinks = [route.get("sink") for route in routes]
         self.assertEqual(len(route_sinks), len(set(route_sinks)))
-        self.assertEqual(set(route_sinks), set(devices))
+        self.assertEqual(set(route_sinks), expected_sinks)
+
+        seen_sources = set()
         for route in routes:
             self.assertEqual(route.get("type"), "mix")
-            self.assertIn(route.get("sink"), devices)
-            sink = devices[route.get("sink")]
-            expected_sink_role = (
-                "source"
-                if (sink.get("type") or "").startswith("AUDIO_DEVICE_IN_")
-                else "sink"
-            )
-            self.assertEqual(sink.get("role"), expected_sink_role)
+            sink_name = route.get("sink")
             sources = [
                 source.strip()
                 for source in (route.get("sources") or "").split(",")
                 if source.strip()
             ]
             self.assertTrue(sources)
-            for source in sources:
-                self.assertIn(source, mix_ports)
-                expected_source_role = (
-                    "sink"
-                    if mix_ports[source].get("flags") == "AUDIO_INPUT_FLAG_PRIMARY"
-                    else "source"
-                )
-                self.assertEqual(mix_ports[source].get("role"), expected_source_role)
+            if sink_name in output_devices:
+                self.assertEqual(devices[sink_name].get("role"), "sink")
+                for source in sources:
+                    self.assertIn(source, output_mix_ports)
+                    seen_sources.add(source)
+            else:
+                self.assertIn(sink_name, input_mix_ports)
+                for source in sources:
+                    self.assertIn(source, input_devices)
+                    self.assertEqual(devices[source].get("role"), "source")
+                    seen_sources.add(source)
+        self.assertEqual(seen_sources, output_mix_ports | input_devices)
 
 
 if __name__ == "__main__":
