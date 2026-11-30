@@ -1028,7 +1028,7 @@ diff -ruN /tmp/z1_settings_smali_orig/com/android/settings/sound/AudioSwitchPref
  
      move-result-object p1
  
-+    if-eqz p1, :cond_1a
++    if-eqz p1, :cond_5c
 +
      invoke-virtual {p1}, Lcom/android/settingslib/bluetooth/A2dpProfile;->getActiveDevice()Landroid/bluetooth/BluetoothDevice;
  
@@ -1037,7 +1037,7 @@ diff -ruN /tmp/z1_settings_smali_orig/com/android/settings/sound/AudioSwitchPref
  
      move-result-object p1
  
-+    if-eqz p1, :cond_2e
++    if-eqz p1, :cond_5c
 +
      invoke-virtual {p1}, Lcom/android/settingslib/bluetooth/HeadsetProfile;->getActiveDevice()Landroid/bluetooth/BluetoothDevice;
  
