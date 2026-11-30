@@ -244,6 +244,7 @@ struct operation {
 
 struct regmap {
 	unsigned int regs[MT6323_CHRSTATUS + 1];
+	unsigned int writes[MT6323_CHRSTATUS + 1];
 	struct operation operations[MAX_OPERATIONS];
 	int operation_count;
 	int fault_at;
@@ -316,8 +317,8 @@ static int regmap_read(struct regmap *regmap, unsigned int reg,
 	return 0;
 }
 
-static int regmap_update_bits(struct regmap *regmap, unsigned int reg,
-			      unsigned int mask, unsigned int value)
+static int regmap_do_update_bits(struct regmap *regmap, unsigned int reg,
+			      unsigned int mask, unsigned int value, bool force)
 {
 	unsigned int effective_mask = mask;
 	int ret;
@@ -343,10 +344,26 @@ static int regmap_update_bits(struct regmap *regmap, unsigned int reg,
 			effective_mask &=
 				~regmap->master_sticky_mask;
 	}
-	regmap->regs[reg] =
-		(regmap->regs[reg] & ~effective_mask) |
-		(value & effective_mask);
+	/* Match regmap.c: ordinary updates skip a write if bits are unchanged. */
+	if (force || (regmap->regs[reg] & effective_mask) != (value & effective_mask)) {
+		regmap->writes[reg]++;
+		regmap->regs[reg] =
+			(regmap->regs[reg] & ~effective_mask) |
+			(value & effective_mask);
+	}
 	return 0;
+}
+
+static int regmap_update_bits(struct regmap *map, unsigned int reg,
+			       unsigned int mask, unsigned int value)
+{
+	return regmap_do_update_bits(map, reg, mask, value, false);
+}
+
+static int __attribute__((unused)) regmap_write_bits(struct regmap *map,
+		unsigned int reg, unsigned int mask, unsigned int value)
+{
+	return regmap_do_update_bits(map, reg, mask, value, true);
 }
 
 static struct power_supply *power_supply_get_by_name(const char *name)
@@ -790,6 +807,34 @@ static void test_feed_watchdog_faults(void)
 	printf("PASS watchdog-feed-fault-injection points=%d\n", baseline);
 }
 
+static void test_watchdog_trigger_writes_repeat(void)
+{
+	struct z1_charger chg;
+	unsigned int c13_writes, c15_writes;
+	int i;
+
+	reset_charger(&chg);
+	/* Readback may retain WR/FLAG_WR=1. A tick still needs a bus write. */
+	map.regs[MT6323_CHR_CON13] =
+		Z1_CHR_CON13_CHRWDT_EN | Z1_CHR_CON13_CHRWDT_WR;
+	map.regs[MT6323_CHR_CON15] =
+		Z1_CHR_CON15_CHRWDT_INT_EN | Z1_CHR_CON15_CHRWDT_FLAG_WR;
+	for (i = 0; i < 3; i++) {
+		c13_writes = map.writes[MT6323_CHR_CON13];
+		c15_writes = map.writes[MT6323_CHR_CON15];
+		CHECK(z1_charger_feed_wdt(&chg) == 0);
+		CHECK(map.writes[MT6323_CHR_CON13] == c13_writes + 1);
+		CHECK(map.writes[MT6323_CHR_CON15] == c15_writes + 1);
+	}
+	/* Hardware initialization must also write the latched triggers. */
+	c13_writes = map.writes[MT6323_CHR_CON13];
+	c15_writes = map.writes[MT6323_CHR_CON15];
+	CHECK(z1_charger_hw_init(&chg) == 0);
+	CHECK(map.writes[MT6323_CHR_CON13] == c13_writes + 1);
+	CHECK(map.writes[MT6323_CHR_CON15] == c15_writes + 1);
+	puts("PASS watchdog-trigger-writes-repeat-even-when-latched");
+}
+
 static void test_stopping_blocks_apply(void)
 {
 	struct z1_charger chg;
@@ -1128,6 +1173,7 @@ static void test_status_separates_cable_from_charge(void)
 
 int main(void)
 {
+	test_watchdog_trigger_writes_repeat();
 	test_status_separates_cable_from_charge();
 	test_battery_probe_notification();
 	test_batsns_probe_order_and_reference_release();
