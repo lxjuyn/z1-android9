@@ -1,0 +1,57 @@
+Z1 #178/#179 offline-prepared diagnostic candidates (2026-12-01)
+
+These scripts are for tomorrow's controlled board test. They have not been
+uploaded or run on the Z1. They require no system.img rewrite. Transfer the
+reviewed scripts through the existing verified serial deployment path into
+/data/local/tmp, then invoke with /system/bin/sh.
+
+1. Read-only snapshot (stdout; redirect to a chosen host/device log):
+   sh /data/local/tmp/z1_snapshot_20261201.sh
+
+   Run before and after the same visible UI action. It records uptime, load,
+   memory, CPU ticks, eMMC I/O, PSI, battery/charger properties, thermal zones,
+   trips/cooling state, CPU/GPU frequencies, backlight and available numeric HWC
+   counters. It does not change brightness, CPU/GPU policy, audio, services or
+   thermal limits. Missing files are skipped and HWC absence is explicit.
+   It does not collect GPS, accounts, serial numbers, full getprop/logcat,
+   process names, app/window names or the unfiltered SurfaceFlinger dump.
+   The battery temp property can still be the project's fixed 25 C fallback;
+   it is not evidence of a working battery temperature sensor. No raw ADC
+   temperature register is guessed or accessed.
+   The SF query has an 8-second timeout; individual sysfs reads depend on
+   driver behavior, so this is not a deadline for the entire snapshot.
+
+2. Single-policy CPU cap experiment (explicit actions):
+   sh /data/local/tmp/z1_cpu_cap_20261201.sh status
+   sh /data/local/tmp/z1_cpu_cap_20261201.sh apply
+   sh /data/local/tmp/z1_cpu_cap_20261201.sh restore
+
+   Fixed target: policy0 max 1001000 kHz, only if the kernel advertises that
+   frequency. If original min exceeds this target, min is lowered first.
+   Governor is saved and checked but never written. GPU, voltage and trips are
+   never written. An already lower original maximum is rejected rather than
+   raised. Applying repeatedly and restoring repeatedly are supported.
+
+   Private state in /data/local/tmp/z1-cpu-cap-20261201 records boot_id,
+   original min/max/governor, expected values and any pending sysfs write.
+   Apply failure attempts safe rollback. Interrupted restore can be retried.
+   Restore refuses a different boot or unexpected min/max/governor changes.
+   Keep the journal until comparison is finished. Do not delete it to bypass
+   a refusal; inspect the actual current values first. A stale lock after a
+   killed process also requires confirming no instance is running before
+   removing the empty lock directory. External policy writers do not share
+   this lock: detected races are refused, but sysfs has no atomic compare/write.
+
+   Collect paired snapshots before/after the same operation with unchanged
+   power, GPU policy and thermal limits. A lower cap is a diagnostic variable,
+   not proof of a black-screen/reset fix or a final performance policy.
+
+Host regression (no hardware):
+   python3 tests/test_z1_diag_candidates_20261201.py
+
+The tests execute these actual shell scripts using fake sysfs/proc. They cover
+normal/raised-min apply+restore, repeated actions, availability and no-raise
+guards, external-change/cross-boot refusal, real file permission write failure,
+rollback, interrupted-write journal recovery, restore retry, locks/corrupt state,
+and snapshot privacy/read-only properties. Environment root overrides exist for
+these isolated fixtures and should be left unset on the board.
