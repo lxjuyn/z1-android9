@@ -4,7 +4,7 @@
 Uses the driver candidate's hash, inode, xattr, fsck and publication checks.
 The existing driver candidate CLI keeps its original path whitelist. This
 separate entry point additionally supports the installed audio loader and
-primary playback policy, both at fixed paths that must already exist.
+primary playback/capture policy, both at fixed paths that must already exist.
 """
 import argparse
 import hashlib
@@ -39,10 +39,47 @@ def validate_payload(entry):
         base.require(policy.tag == "module" and policy.get("name") == "primary" and
                      policy.get("halVersion") == "2.0", "Invalid primary audio policy")
         ports = policy.findall("mixPorts/mixPort")
-        base.require(ports and all(p.get("role") == "source" for p in ports) and
-                     not any(p.get("type", "").startswith("AUDIO_DEVICE_IN_")
-                             for p in policy.findall("devicePorts/devicePort")),
-                     "Primary HAL currently supports playback only")
+        devices = policy.findall("devicePorts/devicePort")
+        endpoints = ports + devices
+        names = [p.get("name") if p.tag == "mixPort" else p.get("tagName")
+                 for p in endpoints]
+        base.require(ports and all(names) and len(set(names)) == len(names),
+                     "Invalid or duplicate audio port names")
+        roles = dict(zip(names, (p.get("role") for p in endpoints)))
+        for port in endpoints:
+            base.require(port.get("role") in {"source", "sink"}, "Invalid audio port role")
+        for port in ports:
+            if port.get("role") != "sink":
+                continue
+            base.require(port.get("flags", "AUDIO_INPUT_FLAG_NONE") ==
+                         "AUDIO_INPUT_FLAG_NONE", "Unsupported capture flags")
+            profiles = port.findall("profile")
+            base.require(profiles, "Missing capture profile")
+            for profile in profiles:
+                base.require(profile.get("format") == "AUDIO_FORMAT_PCM_16_BIT" and
+                             set(profile.get("samplingRates", "").split(",")) <=
+                             {"8000", "16000", "32000", "48000"} and
+                             set(profile.get("channelMasks", "").split(",")) <=
+                             {"AUDIO_CHANNEL_IN_MONO", "AUDIO_CHANNEL_IN_STEREO"},
+                             "Unsupported capture profile")
+        for port in devices:
+            kind = port.get("type", "")
+            if kind.startswith("AUDIO_DEVICE_IN_"):
+                base.require(kind == "AUDIO_DEVICE_IN_BUILTIN_MIC" and
+                             port.get("role") == "source", "Unsupported capture device")
+        attached = [item.text for item in policy.findall("attachedDevices/item")]
+        for port in devices:
+            if port.get("type") == "AUDIO_DEVICE_IN_BUILTIN_MIC":
+                base.require(port.get("tagName") in attached, "Built-in mic must be attached")
+        routes = policy.findall("routes/route")
+        base.require(routes, "Missing audio routes")
+        for route in routes:
+            sources = route.get("sources", "").split(",")
+            base.require(route.get("type") == "mix" and
+                         roles.get(route.get("sink")) == "sink" and
+                         all(roles.get(source.strip()) == "source" for source in sources),
+                         "Invalid audio route direction or endpoint")
+
 
 
 def execute(manifest, output=None, build=False):

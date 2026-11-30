@@ -52,6 +52,25 @@ class AdaptationSystemTests(unittest.TestCase):
         self.dbg("dump " + adaptation.POLICY + " actual", image=self.output)
         self.assertEqual((self.root / "actual").read_bytes(), data)
 
+    def test_reversed_capture_route_rejected(self):
+        policy = (Path(__file__).resolve().parents[1] /
+                  "stock/primary_audio_policy_configuration.xml").read_bytes()
+        self.add_target(adaptation.POLICY, policy.replace(
+            b'sink="primary input" sources="Built-In Mic"',
+            b'sink="Built-In Mic" sources="primary input"'))
+        with self.assertRaisesRegex(ValueError, "route direction"):
+            adaptation.execute(self.manifest, self.output, True)
+        self.assertFalse(self.output.exists())
+
+    def test_unsupported_capture_profile_rejected(self):
+        policy = (Path(__file__).resolve().parents[1] /
+                  "stock/primary_audio_policy_configuration.xml").read_bytes()
+        self.add_target(adaptation.POLICY, policy.replace(
+            b'samplingRates="8000,16000,32000,48000"', b'samplingRates="44100"'))
+        with self.assertRaisesRegex(ValueError, "Unsupported capture profile"):
+            adaptation.execute(self.manifest, self.output, True)
+        self.assertFalse(self.output.exists())
+
     def test_shell_syntax_failure_does_not_publish(self):
         self.add_target(adaptation.LOADER, b"#!/system/bin/sh\nif then\n")
         import subprocess
@@ -59,10 +78,23 @@ class AdaptationSystemTests(unittest.TestCase):
             adaptation.execute(self.manifest, self.output, True)
         self.assertFalse(self.output.exists())
 
-    def test_unimplemented_capture_policy_rejected(self):
+    def test_capture_flags_and_attachment_rejected(self):
+        policy = (Path(__file__).resolve().parents[1] /
+                  "stock/primary_audio_policy_configuration.xml").read_bytes()
+        for invalid, error in ((policy.replace(
+                b'name="primary input" role="sink"',
+                b'name="primary input" role="sink" flags="AUDIO_INPUT_FLAG_PRIMARY"'),
+                "Unsupported capture flags"), (policy.replace(
+                b'<item>Built-In Mic</item>', b''), "must be attached")):
+            self.add_target(adaptation.POLICY, invalid)
+            with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
+                adaptation.execute(self.manifest, self.output, True)
+            self.assertFalse(self.output.exists())
+
+    def test_malformed_capture_policy_rejected(self):
         self.add_target(adaptation.POLICY, b'<module name="primary" halVersion="2.0">'
                         b'<mixPorts><mixPort role="sink"/></mixPorts></module>')
-        with self.assertRaisesRegex(ValueError, "playback only"):
+        with self.assertRaisesRegex(ValueError, "Invalid or duplicate audio port names"):
             adaptation.execute(self.manifest, self.output, True)
         self.assertFalse(self.output.exists())
 
