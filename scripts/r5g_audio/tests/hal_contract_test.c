@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <pthread.h>
 #include <android/log.h>
 #include <hardware/audio.h>
 #include <tinyalsa/asoundlib.h>
@@ -54,16 +55,24 @@ int *__errno(void) { return &mock_errno; }
 struct mixer { int card; };
 struct mixer_ctl { int value; };
 static struct mixer output_mixer;
+static struct mixer_ctl speaker_switch = {1}, speaker_route = {1}, earpiece_switch = {0};
+static unsigned int route_writes, fail_write_at, all_write_calls;
+static const char *missing_control;
+static int mixer_unavailable;
 static struct mixer_ctl playback_gain = {54321}, speaker_gain = {0}, speaker_boost = {0}, headphone_switch = {1};
 static struct mixer_ctl *fail_read_ctl, *fail_write_ctl;
 static unsigned int fail_read_count, fail_write_count;
 static int missing_boost;
 static unsigned int mixer_opens, mixer_closes;
 
-struct mixer *mixer_open(unsigned int card) { mixer_opens++; return &output_mixer; }
+struct mixer *mixer_open(unsigned int card) { if (mixer_unavailable) return NULL; mixer_opens++; return &output_mixer; }
 void mixer_close(struct mixer *m) { (void)m; mixer_closes++; }
 struct mixer_ctl *mixer_get_ctl_by_name(struct mixer *m, const char *name)
 {
+    if (missing_control && !strcmp(name, missing_control)) return NULL;
+    if (!strcmp(name, "Speaker Switch")) return &speaker_switch;
+    if (!strcmp(name, "Speaker Route Switch")) return &speaker_route;
+    if (!strcmp(name, "Earpiece Route Switch")) return &earpiece_switch;
     if (!strcmp(name, "Headphone Switch")) return &headphone_switch;
     if (!strcmp(name, "Playback Volume")) return &playback_gain;
     if (!strcmp(name, "Z1 Speaker Gain Switch")) return &speaker_gain;
@@ -80,6 +89,10 @@ int mixer_ctl_get_value(struct mixer_ctl *ctl, unsigned int id)
 }
 int mixer_ctl_set_value(struct mixer_ctl *ctl, unsigned int id, int value)
 {
+    all_write_calls++;
+    if (all_write_calls == fail_write_at) return -EIO;
+    if (ctl == &speaker_switch || ctl == &speaker_route ||
+        ctl == &earpiece_switch || ctl == &headphone_switch) route_writes++;
     if (ctl == fail_write_ctl && fail_write_count) {
         fail_write_count--;
         return -EIO;
@@ -357,8 +370,8 @@ static void volume_case(struct audio_hw_device *dev, struct audio_stream_out *ou
     CHECK(speaker_gain.value == 1 && speaker_boost.value == 1 &&
           !memcmp(last_data, boosted, sizeof(boosted)), "speaker return reapplies live high gains");
     CHECK(out->common.standby(&out->common) == 0, "speaker enters standby");
-    CHECK(playback_gain.value == 54321 && speaker_gain.value == 0 && speaker_boost.value == 0 && headphone_switch.value == 1,
-          "standby restores all initial mixer controls");
+    CHECK(playback_gain.value == 54321 && speaker_gain.value == 0 && speaker_boost.value == 0 && headphone_switch.value == 0,
+          "standby releases owned gain without rewriting the selected endpoint");
     mode_property = "0";
     CHECK(out->write(out, original, sizeof(original)) == sizeof(original), "speaker resumes");
     CHECK(playback_gain.value == 65535 && speaker_gain.value == 1 && speaker_boost.value == 0 &&
@@ -369,65 +382,73 @@ static void gain_failure_case(struct audio_stream_out *out)
 {
     device_ready = 1;
     mode_property = "1";
-    unsigned int writes_before = write_calls;
-    missing_boost = 1;
-    CHECK(write_audio(out) < 0 && write_calls == writes_before,
-          "missing Boost control refuses playback rather than leaking speaker gain");
-    CHECK(playback_gain.value == 54321 && speaker_gain.value == 0 && speaker_boost.value == 0,
-          "missing control makes no mixer changes");
-    missing_boost = 0;
-    CHECK(write_audio(out) == sizeof(samples), "mixer acquisition recovers after missing control");
-    CHECK(out->common.standby(&out->common) == 0, "reset after missing control recovery");
-
-    struct mixer_ctl *controls[] = {&playback_gain, &speaker_gain, &speaker_boost, &headphone_switch};
-    for (unsigned int i = 0; i < 4; i++) {
-        fail_read_ctl = controls[i];
-        fail_read_count = 1;
-        writes_before = write_calls;
-        CHECK(write_audio(out) < 0 && write_calls == writes_before,
-              "failed mixer snapshot blocks PCM submission");
-        CHECK(playback_gain.value == 54321 && speaker_gain.value == 0 && speaker_boost.value == 0 && headphone_switch.value == 1,
-              "snapshot failure preserves original mixer values");
+    const char *controls[] = {"Playback Volume", "Z1 Speaker Gain Switch",
+        "Z1 Speaker Boost Switch", "Headphone Switch", "Speaker Switch",
+        "Speaker Route Switch", "Earpiece Route Switch"};
+    for (unsigned int i = 0; i < sizeof(controls) / sizeof(controls[0]); i++) {
+        missing_control = controls[i];
+        unsigned int before = write_calls;
+        CHECK(write_audio(out) < 0 && write_calls == before, "missing route control blocks PCM");
+        missing_control = NULL;
+        CHECK(write_audio(out) == sizeof(samples), "missing control acquisition recovers");
+        CHECK(out->common.standby(&out->common) == 0, "release recovered route");
+    }
+    struct mixer_ctl *reads[] = {&playback_gain, &headphone_switch, &speaker_switch, &earpiece_switch};
+    for (unsigned int i = 0; i < sizeof(reads) / sizeof(reads[0]); i++) {
+        fail_read_ctl = reads[i]; fail_read_count = 1;
+        unsigned int before = write_calls;
+        CHECK(write_audio(out) < 0 && write_calls == before, "failed route read blocks PCM");
         fail_read_ctl = NULL;
-        CHECK(write_audio(out) == sizeof(samples), "read failure is retryable");
-        CHECK(out->common.standby(&out->common) == 0, "standby after read failure recovery");
+        CHECK(!speaker_switch.value && !headphone_switch.value && !earpiece_switch.value,
+              "route read failure quiesces all reachable endpoints");
+        CHECK(write_audio(out) == sizeof(samples), "route read failure recovers");
+        CHECK(out->common.standby(&out->common) == 0, "release after read failure");
     }
-    for (unsigned int i = 0; i < 4; i++) {
-        fail_write_ctl = controls[i];
-        fail_write_count = 1;
-        writes_before = write_calls;
-        CHECK(write_audio(out) < 0 && write_calls == writes_before,
-              "mixer write failure prevents PCM submission");
-        fail_write_ctl = NULL;
-        CHECK(out->common.standby(&out->common) == 0, "rollback retry succeeds after mixer write failure");
-        CHECK(playback_gain.value == 54321 && speaker_gain.value == 0 && speaker_boost.value == 0 && headphone_switch.value == 1,
-              "rollback restores all controls after a partial mixer write");
-        CHECK(write_audio(out) == sizeof(samples), "write failure does not latch playback off");
-        CHECK(out->common.standby(&out->common) == 0, "standby after write failure recovery");
+    /* Inject each single write failure across a complete high-speaker switch.
+     * Do not hide a failure by testing only the first write to each control. */
+    all_write_calls = 0;
+    CHECK(write_audio(out) == sizeof(samples), "measure complete route transaction");
+    unsigned int transaction_writes = all_write_calls;
+    CHECK(transaction_writes >= 15, "exercise route and gain writes");
+    CHECK(out->common.standby(&out->common) == 0, "release measured route");
+    for (unsigned int i = 1; i <= transaction_writes; i++) {
+        all_write_calls = 0; fail_write_at = i;
+        unsigned int before = write_calls;
+        CHECK(write_audio(out) < 0 && write_calls == before, "partial route failure never submits PCM");
+        CHECK(!speaker_switch.value && !speaker_route.value && !headphone_switch.value &&
+              !earpiece_switch.value && !speaker_gain.value && !speaker_boost.value,
+              "single write failure ends in quiet route, not an old speaker snapshot");
+        fail_write_at = 0;
+        CHECK(write_audio(out) == sizeof(samples), "partial write failure retries cleanly");
+        CHECK(out->common.standby(&out->common) == 0, "release recovered transaction");
     }
-    fail_write_ctl = &speaker_boost;
-    fail_write_count = 2;
-    writes_before = write_calls;
-    CHECK(write_audio(out) < 0 && write_calls == writes_before,
-          "failed selection plus failed rollback blocks PCM");
-    fail_write_ctl = NULL;
-    CHECK(write_audio(out) == sizeof(samples),
-          "pending restoration retries before the next gain selection");
-    CHECK(out->common.standby(&out->common) == 0, "pending restoration finishes cleanly");
-    CHECK(playback_gain.value == 54321 && speaker_gain.value == 0 && speaker_boost.value == 0,
-          "pending restoration retains the original snapshot");
-    CHECK(write_audio(out) == sizeof(samples), "high mode active before failed headphone route");
-    fail_write_ctl = &speaker_boost;
-    fail_write_count = 1;
+    CHECK(write_audio(out) == sizeof(samples), "high speaker before failed wired switch");
+    fail_write_ctl = &speaker_switch; fail_write_count = 2;
+    unsigned int before = write_calls, closed = close_calls;
     CHECK(out->common.set_parameters(&out->common, "routing=8") < 0,
-          "headphone route reports boost-clear failure");
+          "failed speaker-off switch reports failure");
+    CHECK(close_calls > closed && !speaker_route.value && !speaker_boost.value,
+          "PCM stops and independent mute routes run even when endpoint mute fails");
+    CHECK(write_calls == before, "routing error does not submit more PCM");
     fail_write_ctl = NULL;
-    CHECK(write_audio(out) == sizeof(samples), "headphone route retries clear on next write");
-    CHECK(speaker_gain.value == 0 && speaker_boost.value == 0 && playback_gain.value == 54321,
-          "recovered headphone route is free of speaker boost");
+    CHECK(write_audio(out) == sizeof(samples) && !speaker_switch.value && headphone_switch.value,
+          "failed wired request stays wired on retry, never falls back to speaker");
+    CHECK(out->common.set_device(&out->common, AUDIO_DEVICE_OUT_SPEAKER) == 0,
+          "speaker before persistent boost-control failure");
+    fail_write_ctl = &speaker_boost; fail_write_count = 20;
+    before = write_calls;
+    CHECK(out->common.set_device(&out->common, AUDIO_DEVICE_OUT_WIRED_HEADPHONE) < 0,
+          "persistent boost-clear failure rejects wired transition");
+    CHECK(write_audio(out) < 0 && write_calls == before && !speaker_switch.value &&
+          !speaker_route.value && !headphone_switch.value && !earpiece_switch.value,
+          "failed cleanup remains pending and muted instead of resuming PCM");
+    fail_write_ctl = NULL;
+    CHECK(write_audio(out) == sizeof(samples) && !speaker_switch.value && headphone_switch.value &&
+          !speaker_gain.value && !speaker_boost.value && playback_gain.value == 54321,
+          "pending cleanup retries original digital baseline then selects wired without stale boost");
     CHECK(out->common.standby(&out->common) == 0, "finish failure test in standby");
-    CHECK(mixer_opens == mixer_closes, "all mixer handles released after failure recovery");
-    printf("gain failures: missing/read/write/route failures are recoverable and restore state\n");
+    CHECK(mixer_opens == mixer_closes, "all handles released after error recovery");
+    printf("gain failures: missing controls, read errors and every partial route write fail closed\n");
 }
 
 static void gain_saved_case(struct audio_stream_out *out)
@@ -443,9 +464,9 @@ static void gain_saved_case(struct audio_stream_out *out)
     CHECK(speaker_gain.value == 0 && speaker_boost.value == 0 && playback_gain.value == 54321,
           "headphones clear preexisting speaker switches");
     CHECK(out->common.standby(&out->common) == 0, "standby restores pre-playback state");
-    CHECK(speaker_gain.value == 1 && speaker_boost.value == 1 && playback_gain.value == 54321,
-          "standby restores exact original mixer snapshot");
-    printf("gain snapshot: nonzero switches restored only after playback stops\n");
+    CHECK(speaker_gain.value == 0 && speaker_boost.value == 0 && playback_gain.value == 54321 && headphone_switch.value == 1 && speaker_switch.value == 0,
+          "standby never reinstates stale speaker boost over a wired route");
+    printf("gain snapshot: stale speaker boosts are not restored\n");
 }
 
 static void wired_first_case(struct audio_stream_out *out)
@@ -466,11 +487,157 @@ static void wired_first_case(struct audio_stream_out *out)
     CHECK(!memcmp(last_data, quiet, sizeof(quiet)),
           "wired-first PCM bypasses persistent speaker boost");
     CHECK(out->common.standby(&out->common) == 0, "wired-first standby succeeds");
-    CHECK(headphone_switch.value == 0 && speaker_gain.value == 1 &&
-          speaker_boost.value == 1 && playback_gain.value == 54321,
-          "wired-first standby restores exact pre-playback mixer state");
+    CHECK(headphone_switch.value == 1 && speaker_gain.value == 0 &&
+          speaker_boost.value == 0 && playback_gain.value == 54321 && speaker_switch.value == 0,
+          "wired-first standby leaves speaker muted and wired endpoint selected");
     CHECK(mixer_opens == mixer_closes, "wired-first snapshot releases mixer at standby");
-    printf("wired-first: stale boosted speaker state cleared during playback and restored at standby\n");
+    printf("wired-first: stale boosted speaker state never returns at standby\n");
+}
+
+static void route_matrix_case(struct audio_stream_out *out)
+{
+    device_ready = 1;
+    mode_property = "1";
+    const unsigned int masks[] = {1, 2, 4, 8, 3, 6, 10, 12, 15, 0,
+                                 AUDIO_DEVICE_OUT_DEFAULT};
+    for (unsigned int i = 0; i < sizeof(masks) / sizeof(masks[0]); i++) {
+        unsigned int mask = masks[i];
+        unsigned int selected = (!mask || mask == AUDIO_DEVICE_OUT_DEFAULT) ? 2 : mask;
+        CHECK(out->common.set_device(&out->common, mask) == 0, "supported device selection");
+        if (!mask || mask == AUDIO_DEVICE_OUT_DEFAULT)
+            CHECK(!speaker_boost.value, "default routing callback uses normal gain before the next write");
+        CHECK(write_audio(out) == sizeof(samples), "supported device playback");
+        CHECK(speaker_switch.value == !!(selected & 2) &&
+              speaker_route.value == !!(selected & 2), "speaker endpoint and HP-fed route agree");
+        CHECK(headphone_switch.value == !!(selected & 12), "headphone endpoint follows wired mask");
+        CHECK(earpiece_switch.value == !!(selected & 1), "earpiece uses its own DAC route");
+        if (selected != 2)
+            CHECK(!speaker_gain.value && !speaker_boost.value && playback_gain.value == 54321,
+                  "all nonexclusive-speaker masks bypass speaker enhancement");
+        unsigned int before = route_writes;
+        CHECK(write_audio(out) == sizeof(samples) && route_writes == before,
+              "unchanged route does not toggle endpoint on each PCM block");
+    }
+    CHECK(out->common.set_device(&out->common, AUDIO_DEVICE_OUT_BLUETOOTH_A2DP) == -ENOTSUP,
+          "unsupported device fails instead of silently playing through a local endpoint");
+    unsigned int before = write_calls;
+    CHECK(write_audio(out) == -ENOTSUP && write_calls == before &&
+          !speaker_switch.value && !speaker_route.value && !headphone_switch.value && !earpiece_switch.value,
+          "unsupported device keeps all local routes muted");
+    CHECK(out->common.set_device(&out->common, AUDIO_DEVICE_OUT_SPEAKER) == 0 &&
+          write_audio(out) == sizeof(samples), "valid speaker request recovers after unsupported device");
+    printf("route matrix: exclusive/combined/default endpoints and unsupported fail-closed output\n");
+}
+
+static void route_external_case(struct audio_stream_out *out)
+{
+    device_ready = 1;
+    mode_property = "1";
+    headphone_switch.value = 0;
+    CHECK(write_audio(out) == sizeof(samples), "start speaker before external event");
+    /* The prior bug restored HP=0 over this later HP=1 event at standby. */
+    headphone_switch.value = 1;
+    speaker_switch.value = 0;
+    speaker_route.value = 0;
+    earpiece_switch.value = 1;
+    playback_gain.value = 23456;
+    unsigned int before = route_writes;
+    CHECK(out->common.standby(&out->common) == 0, "standby after external route update");
+    CHECK(route_writes == before && headphone_switch.value == 1 && !speaker_switch.value &&
+          !speaker_route.value && earpiece_switch.value == 1 && playback_gain.value == 23456,
+          "standby preserves newer endpoint and mixer values without old-snapshot writes");
+    CHECK(write_audio(out) == sizeof(samples), "same device resumes after standby");
+    CHECK(!headphone_switch.value && speaker_switch.value && speaker_route.value &&
+          !earpiece_switch.value && speaker_boost.value, "new active acquisition reapplies requested speaker route");
+    CHECK(out->common.set_device(&out->common, AUDIO_DEVICE_OUT_WIRED_HEADPHONE) == 0,
+          "select exclusive wired route");
+    CHECK(out->common.standby(&out->common) == 0 && !speaker_switch.value &&
+          headphone_switch.value && !speaker_gain.value && !speaker_boost.value,
+          "wired standby never reopens old external amplifier or old boost");
+    CHECK(write_audio(out) == sizeof(samples) && !speaker_switch.value && headphone_switch.value,
+          "wired stream resumes on wired route with the same devices value");
+    /* A same-route write/property update must not undo a later external pin. */
+    CHECK(out->common.set_device(&out->common, AUDIO_DEVICE_OUT_SPEAKER) == 0, "speaker request");
+    headphone_switch.value = 1; speaker_switch.value = 0;
+    before = route_writes;
+    mode_property = "0";
+    CHECK(write_audio(out) == sizeof(samples), "external headphone event while speaker requested");
+    mode_property = "1";
+    CHECK(write_audio(out) == sizeof(samples) && route_writes == before &&
+          headphone_switch.value == 1 && !speaker_switch.value && !speaker_gain.value && !speaker_boost.value,
+          "high property change does not fight a newer headphone endpoint event");
+    printf("external route: standby preserves later mixer changes; resumed streams reacquire requested route\n");
+}
+
+struct writer_args { struct audio_stream_out *out; ssize_t result; pthread_barrier_t *barrier; };
+static void *concurrent_write(void *arg)
+{
+    struct writer_args *w = arg;
+    pthread_barrier_wait(w->barrier);
+    w->result = write_audio(w->out);
+    return NULL;
+}
+
+static void route_owner_case(struct audio_hw_device *dev, struct audio_stream_out *out)
+{
+    struct audio_stream_out *other = open_stream(dev);
+    device_ready = 1;
+    pthread_barrier_t barrier;
+    pthread_barrier_init(&barrier, NULL, 2);
+    struct writer_args a = {out, 0, &barrier}, b = {other, 0, &barrier};
+    pthread_t first, second;
+    pthread_create(&first, NULL, concurrent_write, &a);
+    pthread_create(&second, NULL, concurrent_write, &b);
+    pthread_join(first, NULL); pthread_join(second, NULL);
+    CHECK((a.result == sizeof(samples) && b.result == -EBUSY) ||
+          (b.result == sizeof(samples) && a.result == -EBUSY), "only one simultaneous stream owns mixer and PCM");
+    struct audio_stream_out *winner = a.result >= 0 ? out : other;
+    struct audio_stream_out *loser = a.result < 0 ? out : other;
+    unsigned int before = route_writes;
+    CHECK(loser->common.standby(&loser->common) == 0 && route_writes == before,
+          "inactive stream standby does not alter active owner's route");
+    CHECK(write_audio(loser) == -EBUSY, "inactive standby does not steal ownership");
+    CHECK(winner->common.standby(&winner->common) == 0, "owner releases at standby");
+    CHECK(write_audio(loser) == sizeof(samples), "other stream can acquire after owner standby");
+    dev->close_output_stream(dev, other);
+    pthread_barrier_destroy(&barrier);
+    printf("route ownership: concurrent acquisition serialized; inactive streams cannot change routing\n");
+}
+
+static void route_owner_failure_case(struct audio_hw_device *dev, struct audio_stream_out *out)
+{
+    struct audio_stream_out *other = open_stream(dev);
+    device_ready = 0;
+    CHECK(write_audio(out) < 0, "owner PCM open fails before card becomes ready");
+    device_ready = 1;
+    CHECK(write_audio(other) == sizeof(samples), "other stream acquires after clean PCM-open failure");
+    CHECK(write_audio(out) == -EBUSY, "failed stream cannot disturb later successful owner");
+    CHECK(other->common.standby(&other->common) == 0 && out->common.standby(&out->common) == 0,
+          "release owner and reset failed stream retry delay");
+    missing_control = "Headphone Switch";
+    CHECK(write_audio(out) < 0, "route acquisition fails");
+    missing_control = NULL;
+    CHECK(write_audio(other) == sizeof(samples), "other stream acquires after complete route-error cleanup");
+    CHECK(other->common.standby(&other->common) == 0, "release recovered stream");
+    mode_property = "1";
+    CHECK(write_audio(out) == sizeof(samples), "first stream starts high speaker");
+    fail_write_ctl = &speaker_boost; fail_write_count = 20;
+    CHECK(out->common.set_device(&out->common, AUDIO_DEVICE_OUT_WIRED_HEADPHONE) < 0,
+          "failed switch leaves gain cleanup pending");
+    CHECK(write_audio(other) == -EBUSY, "unfinished gain cleanup retains ownership despite PCM close");
+    fail_write_ctl = NULL;
+    CHECK(out->common.standby(&out->common) == 0, "finish pending cleanup");
+    CHECK(write_audio(other) == sizeof(samples), "other stream acquires after pending cleanup succeeds");
+    CHECK(other->common.standby(&other->common) == 0, "release second owner");
+    CHECK(out->common.set_device(&out->common, AUDIO_DEVICE_OUT_SPEAKER) == 0 &&
+          write_audio(out) == sizeof(samples), "speaker before clean routing failure");
+    fail_write_ctl = &speaker_switch; fail_write_count = 1;
+    CHECK(out->common.set_device(&out->common, AUDIO_DEVICE_OUT_WIRED_HEADPHONE) < 0,
+          "set_device fails after complete cleanup");
+    fail_write_ctl = NULL;
+    CHECK(write_audio(other) == sizeof(samples), "set_device error also releases a fully cleaned owner");
+    dev->close_output_stream(dev, other);
+    printf("route ownership failures: idle clean stream releases, pending cleanup retains ownership\n");
 }
 
 static void pcm_range_case(struct audio_stream_out *out)
@@ -823,6 +990,10 @@ int main(int argc, char **argv)
     else if (strcmp(argv[1], "gain-failures") == 0) gain_failure_case(out);
     else if (strcmp(argv[1], "gain-saved") == 0) gain_saved_case(out);
     else if (strcmp(argv[1], "wired-first") == 0) wired_first_case(out);
+    else if (strcmp(argv[1], "route-matrix") == 0) route_matrix_case(out);
+    else if (strcmp(argv[1], "route-external") == 0) route_external_case(out);
+    else if (strcmp(argv[1], "route-owner") == 0) route_owner_case(dev, out);
+    else if (strcmp(argv[1], "route-owner-failures") == 0) route_owner_failure_case(dev, out);
     else if (strcmp(argv[1], "pcm-range") == 0) pcm_range_case(out);
     else if (strcmp(argv[1], "malformed-output") == 0) malformed_output_case(out);
     else if (strcmp(argv[1], "write-error") == 0) write_error_case(out);

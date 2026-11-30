@@ -64,6 +64,10 @@ cases=(
     gain-failures
     gain-saved
     wired-first
+    route-matrix
+    route-external
+    route-owner
+    route-owner-failures
     pcm-range
     malformed-output
     write-error

@@ -4,6 +4,9 @@ set -eu
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 ROOT=$(CDPATH= cd -- "$HERE/../../../.." && pwd)
 IMAGE=${1:-"$ROOT/out/r6_audio_candidate_20261119/system.img"}
+# Optional candidate is staged only into the temporary QEMU guest. The source
+# image stays read-only, so validating a small HAL never requires a system pack.
+CANDIDATE=${2:-}
 NDK=${NDK:-"$ROOT/android-ndk-r26d"}
 CC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/armv7a-linux-androideabi28-clang"
 QEMU=${QEMU:-qemu-arm-static}
@@ -43,7 +46,12 @@ done
 for target in /vendor/lib/hw/audio.primary.mt6572.so \
               /vendor/lib/libaudio.primary.default.so \
               /vendor/lib/hw/audio.primary.default.so; do
-    extract "$target" "$guest$target"
+    if [ -n "$CANDIDATE" ]; then
+        test -s "$CANDIDATE"
+        cp "$CANDIDATE" "$guest$target"
+    else
+        extract "$target" "$guest$target"
+    fi
 done
 
 "$CC" -fPIE -pie -O2 -Wall -Wextra -Werror \
