@@ -55,3 +55,10 @@ CPU当前min806/max1300MHz，GPU performance416MHz。旧#178 thermal尚未用上
 ## 主机串口结果通道修订（尚待新轮实机请求）
 
 `z1_uart_hex.py` 已改成轮询有界首行receipt/末尾完成状态，不再反复回传旧out.txt；完成后固定文件inode，以一次hex回读并校验前后SHA、实际字节SHA及receipt/trailer。保留一次dispatch、严格marker和默认等待，超时仍不重放。21项真实PTY回归通过，含大旧结果、w字节损坏、4MiB边界、结果/捕获变更与截断。归档 `bridge_backups/products/products_uart_root_receipt_20261201_171316`。此时设备仍在离线充电，新版本尚未执行设备请求，勿记为板测通过。
+
+
+## HWC快照过滤修订与新小包
+
+仅将 `scripts/diag/z1_snapshot_20261201.sh` 的SurfaceFlinger复杂awk过滤改为POSIX shell+grep，严格字段白名单/单metrics行/数字字符串；其余proc采集和CPUcap策略未动。19项实际shell测试通过（含长64位数、错误字段、隐私、复杂awk禁用与真实8秒timeout），新脚本SHA `0534a03a605f15175c6faac0dd5d00038dfd4ee5f9750b34149bf2c2f7c1fe1c`。尚未上传运行，旧data中的snapshot仍是旧版。
+
+新版小包：`out/z1_live_hotfix_20261201_171542`；副本 `bridge_backups/products/products_z1_live_hotfix_20261201_171542`。它包含修订工具、同一Settings差分与helper、当前状态及下一轮静音对照/恢复脚本。两份音效脚本仅本机准备，未发到板，锁屏音效值还未改变；也没有改变HAL、CPU策略或亮度。旧封存包不覆盖。

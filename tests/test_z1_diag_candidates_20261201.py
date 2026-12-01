@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 
@@ -195,6 +196,132 @@ class DiagnosticCandidates(unittest.TestCase):
             output = self.shell(self.snapshot).stdout
             self.assertIn("hwc.unavailable=1", output)
             self.assertNotIn("hwc.frames=", output)
+
+    def hwc_dump(self, payload):
+        binary = self.base / "bin"
+        self.put(binary / "dumpsys", "#!/bin/sh\ncat <<'EOF'\n" + payload + "\nEOF")
+        (binary / "dumpsys").chmod(0o755)
+        self.env["PATH"] = str(binary) + ":/usr/bin:/bin"
+        return binary
+
+    def hwc_lines(self, output):
+        return [line for line in output.splitlines()
+                if line.startswith("Z1_SNAPSHOT hwc.")]
+
+    def test_snapshot_preserves_u64_counters_as_exact_strings(self):
+        self.hwc_dump(
+            "  z1hwc2_metrics\tversion=r7.candidate-1+test opened_ms=4294967296 "
+            "frames=18446744073709551615 copy_bytes=9223372036854775808 "
+            "copy_cpu_ns=00000000004294967296 commit_wall_ns=18446744073709551614")
+        self.assertEqual(set(self.hwc_lines(self.shell(self.snapshot).stdout)), {
+            "Z1_SNAPSHOT hwc.version=r7.candidate-1+test",
+            "Z1_SNAPSHOT hwc.opened_ms=4294967296",
+            "Z1_SNAPSHOT hwc.frames=18446744073709551615",
+            "Z1_SNAPSHOT hwc.copy_bytes=9223372036854775808",
+            "Z1_SNAPSHOT hwc.copy_cpu_ns=00000000004294967296",
+            "Z1_SNAPSHOT hwc.commit_wall_ns=18446744073709551614",
+        })
+
+    def test_snapshot_rejects_malformed_values_and_unknown_fields(self):
+        self.hwc_dump(
+            "PrivateWindow SECRET\n"
+            "z1hwc2_metrics frames=42 version=private/version opened_ms=-1 "
+            "present_calls=+4 present_ok=1.0 present_busy=0x10 present_error=1e9 "
+            "present_skipped= commit_calls=5=SECRET copy_bytes=123/SECRET "
+            "copy_wall_ns=123SECRET copy_cpu_ns=5\tkms_waits=43 "
+            "unknown=123 account=SECRET\n"
+            "device_id=SECRET")
+        result = self.shell(self.snapshot)
+        self.assertEqual(set(self.hwc_lines(result.stdout)), {
+            "Z1_SNAPSHOT hwc.frames=42",
+            "Z1_SNAPSHOT hwc.copy_cpu_ns=5",
+            "Z1_SNAPSHOT hwc.kms_waits=43",
+        })
+        self.assertNotIn("SECRET", result.stdout + result.stderr)
+
+    def test_snapshot_requires_a_valid_counter(self):
+        for fields in ("", "version=r7", "frames=", "frames=1=SECRET",
+                       "frames=-1 copy_bytes=NaN", "account=123 version=bad/version"):
+            with self.subTest(fields=fields):
+                self.hwc_dump("z1hwc2_metrics " + fields)
+                result = self.shell(self.snapshot)
+                self.assertEqual(self.hwc_lines(result.stdout),
+                                 ["Z1_SNAPSHOT hwc.unavailable=1"])
+                self.assertNotIn("SECRET", result.stdout + result.stderr)
+
+    def test_snapshot_rejects_all_fields_when_metrics_lines_are_multiple(self):
+        for payload in (
+                "z1hwc2_metrics frames=123 version=r7\n  z1hwc2_metrics frames=456",
+                "\tz1hwc2_metrics unavailable=busy\nz1hwc2_metrics frames=123",
+                "z1hwc2_metrics frames=123\nz1hwc2_metrics",
+        ):
+            with self.subTest(payload=payload):
+                self.hwc_dump(payload)
+                self.assertEqual(self.hwc_lines(self.shell(self.snapshot).stdout),
+                                 ["Z1_SNAPSHOT hwc.unavailable=1"])
+
+    def test_snapshot_ignores_metrics_lookalikes_and_wildcards(self):
+        self.hwc_dump(
+            "PrivateWindow z1hwc2_metrics frames=123\n"
+            "z1hwc2_metrics_suffix frames=456\n"
+            "z1hwc2_metrics=frames=789")
+        self.assertEqual(self.hwc_lines(self.shell(self.snapshot).stdout),
+                         ["Z1_SNAPSHOT hwc.unavailable=1"])
+        # A token must not become valid by expanding to a matching filename.
+        (self.base / "version=SECRET").touch()
+        self.hwc_dump("z1hwc2_metrics frames=1 version=* account=SECRET")
+        runner = self.base / "snapshot-in-fixture.sh"
+        self.put(runner, '#!/bin/sh\ncd "$Z1_PROC_ROOT/.." || exit 1\nexec sh ./snapshot.sh')
+        self.assertEqual(self.hwc_lines(self.shell(runner).stdout),
+                         ["Z1_SNAPSHOT hwc.frames=1"])
+
+    def test_snapshot_hwc_never_calls_complex_awk(self):
+        binary = self.hwc_dump("z1hwc2_metrics frames=18446744073709551615")
+        real_awk = shutil.which("awk")
+        self.assertIsNotNone(real_awk)
+        self.put(binary / "awk", "#!/bin/sh\n"
+                 "case $1 in\n"
+                 "  *z1hwc2*|*split*|*fields*) echo COMPLEX_AWK_FORBIDDEN >&2; exit 139 ;;\n"
+                 "esac\nexec " + real_awk + ' "$@"')
+        (binary / "awk").chmod(0o755)
+        # Demonstrate that the guard would reject the old HWC parser.
+        rejected = subprocess.run([str(binary / "awk"),
+                                   'BEGIN { fields["frames"]=1 }'],
+                                  capture_output=True, text=True)
+        self.assertEqual(rejected.returncode, 139)
+        self.put(self.proc / "uptime", "123.45 12.34")
+        self.put(self.proc / "loadavg", "0.10 0.20 0.30 1/55 8888")
+        self.put(self.proc / "meminfo", "MemTotal: 1000 kB")
+        self.put(self.proc / "stat", "cpu  1 2 3 4\ncpu0 1 2 3 4")
+        self.put(self.proc / "diskstats", "179 0 mmcblk0 1 2 3 4")
+        result = self.shell(self.snapshot)
+        for field in ("uptime_s=123.45", "load1=0.10", "mem_MemTotal: 1000 kB",
+                      "cpu_ticks cpu0 1 2 3 4", "emmc_stats 179 0 mmcblk0 1 2 3 4",
+                      "hwc.frames=18446744073709551615"):
+            self.assertIn(field, result.stdout)
+        self.assertNotIn("COMPLEX_AWK_FORBIDDEN", result.stdout + result.stderr)
+
+    def test_snapshot_without_timeout_does_not_dump_surfaceflinger(self):
+        binary = self.hwc_dump("z1hwc2_metrics frames=123")
+        for command in ("sh", "cat", "grep"):
+            (binary / command).symlink_to(shutil.which(command))
+        self.env["PATH"] = str(binary)
+        self.assertEqual(self.hwc_lines(self.shell(self.snapshot).stdout),
+                         ["Z1_SNAPSHOT hwc.unavailable=1"])
+
+    def test_snapshot_bounds_surfaceflinger_dump(self):
+        binary = self.hwc_dump("")
+        self.put(binary / "dumpsys", "#!/bin/sh\n"
+                 'test "$*" = "-t 6 SurfaceFlinger" || exit 99\n'
+                 "printf 'PrivateWindow SECRET\\n'\nexec sleep 30")
+        (binary / "dumpsys").chmod(0o755)
+        started = time.monotonic()
+        result = self.shell(self.snapshot)
+        self.assertGreaterEqual(time.monotonic() - started, 7)
+        self.assertEqual(self.hwc_lines(result.stdout),
+                         ["Z1_SNAPSHOT hwc.unavailable=1"])
+        self.assertIn("Z1_SNAPSHOT end=1", result.stdout)
+        self.assertNotIn("SECRET", result.stdout + result.stderr)
 
 
 if __name__ == "__main__":

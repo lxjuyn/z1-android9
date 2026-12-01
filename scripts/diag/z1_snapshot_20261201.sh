@@ -82,22 +82,64 @@ if command -v getprop >/dev/null 2>&1; then
 fi
 if command -v dumpsys >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
     # Emit known counters/version, never the rest of the SF dump.
-    timeout 8 dumpsys -t 6 SurfaceFlinger 2>/dev/null | awk '
-        $1 == "z1hwc2_metrics" {
-            count++;
-            for (i=2; i<=NF; i++) {
-                split($i, a, "=");
-                if (a[1] == "version" && a[2] ~ /^[a-zA-Z0-9_.+-]+$/)
-                    fields[a[1]]=a[2];
-                if (a[1] ~ /^(opened_ms|frames|present_calls|present_ok|present_busy|present_error|present_skipped|commit_calls|commit_ok|commit_fail|device_only_frames|client_frames|copy_calls|copy_fail|copy_bytes|copy_wall_ns|copy_cpu_ns|acquire_waits|acquire_wait_fail|acquire_wait_ns|kms_waits|kms_wait_fail|kms_wait_ns|commit_wall_ns|vsync_callbacks|vsync_failures)$/ && a[2] ~ /^[0-9]+$/) {
-                    fields[a[1]]=a[2]; counters++;
-                }
-            }
-        }
-        END {
-            if (count != 1 || !counters) print "Z1_SNAPSHOT hwc.unavailable=1";
-            else for (key in fields) print "Z1_SNAPSHOT hwc." key "=" fields[key];
-        }'
+    # The device awk crashes on the old array-based HWC filter. Keep counters
+    # as strings: neither shell arithmetic nor numeric printf is safe for u64.
+    timeout 8 dumpsys -t 6 SurfaceFlinger 2>/dev/null |
+        LC_ALL=C grep -E '^[[:space:]]*z1hwc2_metrics([[:space:]]|$)' | (
+        hwc_seen=0
+        hwc_line=
+        while IFS= read -r hwc_current; do
+            case $hwc_seen in
+                0) hwc_line=$hwc_current; hwc_seen=1 ;;
+                *) hwc_seen=multiple ;;
+            esac
+        done
+        if [ "$hwc_seen" != 1 ]; then
+            printf 'Z1_SNAPSHOT hwc.unavailable=1\n'
+            exit 0
+        fi
+        # Split only on whitespace, without expanding untrusted wildcard text.
+        set -f
+        IFS=$(printf ' \t')
+        set -- $hwc_line
+        shift
+        hwc_output=
+        hwc_has_counters=0
+        for hwc_key in version opened_ms frames present_calls present_ok \
+            present_busy present_error present_skipped commit_calls commit_ok \
+            commit_fail device_only_frames client_frames copy_calls copy_fail \
+            copy_bytes copy_wall_ns copy_cpu_ns acquire_waits acquire_wait_fail \
+            acquire_wait_ns kms_waits kms_wait_fail kms_wait_ns commit_wall_ns \
+            vsync_callbacks vsync_failures; do
+            hwc_value=
+            for hwc_token do
+                case $hwc_token in
+                    "$hwc_key="*)
+                        hwc_candidate=${hwc_token#*=}
+                        case $hwc_key in
+                            version)
+                                case $hwc_candidate in
+                                    ''|*[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.+-]*) continue ;;
+                                esac ;;
+                            *)
+                                case $hwc_candidate in
+                                    ''|*[!0123456789]*) continue ;;
+                                esac
+                                hwc_has_counters=1 ;;
+                        esac
+                        hwc_value=$hwc_candidate ;;
+                esac
+            done
+            [ -n "$hwc_value" ] || continue
+            hwc_output="${hwc_output}Z1_SNAPSHOT hwc.$hwc_key=$hwc_value
+"
+        done
+        if [ "$hwc_has_counters" = 1 ]; then
+            printf '%s' "$hwc_output"
+        else
+            printf 'Z1_SNAPSHOT hwc.unavailable=1\n'
+        fi
+    )
 else
     printf 'Z1_SNAPSHOT hwc.unavailable=1\n'
 fi
