@@ -31,9 +31,11 @@ using hwc2_callback_data_t = void *;
 using hwc2_function_pointer_t = void (*)();
 struct hwc2_device_t {};
 struct hwc_rect_t { int left, top, right, bottom; };
+struct hwc_region_t { size_t numRects; const hwc_rect_t *rects; };
 struct hwc_frect_t { float left, top, right, bottom; };
 struct drmModeModeInfo { int unused; uint32_t vrefresh; };
 struct drmModeAtomicReq { int unused; };
+constexpr uint32_t DRM_MODE_ATOMIC_NONBLOCK = 0x200;
 constexpr uint32_t DRM_MODE_ATOMIC_ALLOW_MODESET = 0x400;
 constexpr uint32_t DRM_FORMAT_ABGR8888 = 1, DRM_FORMAT_ARGB8888 = 2;
 /* PRODUCTION_TYPES */
@@ -51,7 +53,8 @@ static bool real_syscalls;
 static int allocations, commits, imports, copies, small_copies, plane_calls;
 static int removed_fbs, import_result, copy_result, small_result;
 static int reserve_failure, dup_failure, dup_interruptions, next_fd, dup_calls;
-static int commit_failures, no_commit_fence, program_failure, add_failure;
+static int commit_failures, commit_ebusy, no_commit_fence, program_failure, add_failure;
+static int usleep_calls;
 static int32_t *out_fence_ptr;
 static std::vector<int> copied_slots, small_slots;
 static std::vector<uint32_t> closed_gems, commit_flags;
@@ -85,6 +88,7 @@ static int mock_close(int fd) { closed_fds.push_back(fd); return 0; }
 static z1_hwc2 *H(hwc2_device_t *d) { return static_cast<z1_hwc2 *>(d); }
 static void klogf(int, const char *, ...) {}
 static int hal_bpp(int format) { return format == 1 ? 4 : 0; }
+static const char *hal_fmt_name(int format) { return format == 1 ? "RGBA_8888" : "?"; }
 static int copy_into_dumb(z1_hwc2 *h, z1_dumb *d, buffer_handle_t) {
     ++copies;
     copied_slots.push_back(h->client_copy_slot);
@@ -101,11 +105,13 @@ static drmModeAtomicReq *drmModeAtomicAlloc() { ++allocations; return &request; 
 static void drmModeAtomicFree(drmModeAtomicReq *) {}
 static int drmModeAtomicCommit(int, drmModeAtomicReq *, uint32_t flags, void *) {
     ++commits; commit_flags.push_back(flags);
+    if (commit_ebusy > 0) { --commit_ebusy; errno = EBUSY; return -1; }
     if (commit_failures > 0) { --commit_failures; errno = EINVAL; return -1; }
     CHECK(out_fence_ptr != nullptr);
     *out_fence_ptr = no_commit_fence ? -1 : 90 + commits;
     return 0;
 }
+static int mock_usleep(useconds_t) { ++usleep_calls; return 0; }
 static int drmModeDestroyPropertyBlob(int, uint32_t) { return 0; }
 static int drmModeCreatePropertyBlob(int, const void *, size_t, uint32_t *b) { *b = 1; return 0; }
 static bool add_prop(drmModeAtomicReq *, const char *name, uint32_t, uint32_t, uint64_t val) {
@@ -145,12 +151,14 @@ static int mock_ioctl(int fd, unsigned long command, sync_file_info *info) {
 #define poll mock_poll
 #define clock_gettime mock_clock_gettime
 #define close mock_close
+#define usleep mock_usleep
 static int32_t z1_retry_pending_wake(z1_hwc2 *) { return HWC2_ERROR_NONE; }
 /* PRODUCTION_FUNCTIONS */
 #undef ioctl
 #undef fcntl
 #undef dup3
 #undef close
+#undef usleep
 #undef clock_gettime
 #undef poll
 
@@ -159,10 +167,10 @@ static void reset() {
     step_index = 0; clock_ns = 1000000000; clock_error = 0; real_syscalls = false;
     sync_status = 1; sync_error = sync_interruptions = sync_queries = 0;
     allocations = commits = imports = copies = small_copies = plane_calls = 0;
-    removed_fbs = 0;
+    removed_fbs = 0; usleep_calls = 0;
     import_result = copy_result = small_result = 0; zero_fb = false; g_verbose = 0;
     reserve_failure = dup_failure = dup_interruptions = dup_calls = 0; next_fd = 200;
-    commit_failures = no_commit_fence = program_failure = add_failure = 0;
+    commit_failures = commit_ebusy = no_commit_fence = program_failure = add_failure = 0;
     out_fence_ptr = nullptr; copied_slots.clear(); small_slots.clear();
     closed_gems.clear(); commit_flags.clear(); programmed.clear();
 }
@@ -508,7 +516,9 @@ static void fallback_preserves_prepared_small_crop() {
     z1_hwc2 h{}; setup_display(h); layer(h, 1, -1); h.modeset_done = false;
     commit_failures = 1; int32_t f = 8;
     CHECK(z1_present_display(&h, 0, &f) == HWC2_ERROR_NONE);
-    CHECK(commits == 2); CHECK(commit_flags[1] == 0);
+    CHECK(commits == 2);
+    CHECK(commit_flags[0] == DRM_MODE_ATOMIC_NONBLOCK);
+    CHECK(commit_flags[1] == DRM_MODE_ATOMIC_NONBLOCK);
     CHECK(programmed[0].first == 33); CHECK(programmed[4].first == 33);
     CHECK(programmed[0].second.right == 32); CHECK(programmed[4].second.right == 32);
 }
@@ -552,6 +562,110 @@ static void host_real_poll() {
     CHECK(::close(fds[0]) == 0);
     CHECK(wait_fence(fds[0], 5) == -EBADF);
 }
+static void present_uses_nonblock_when_modeset_done() {
+    z1_hwc2 h{}; setup_display(h); layer(h, 1, -1);
+    int32_t f = -1;
+    CHECK(z1_present_display(&h, 0, &f) == HWC2_ERROR_NONE);
+    CHECK(commit_flags == std::vector<uint32_t>{DRM_MODE_ATOMIC_NONBLOCK});
+}
+static void present_retries_ebusy_nonblock() {
+    z1_hwc2 h{}; setup_display(h); layer(h, 1, -1);
+    commit_ebusy = 2; int32_t f = -1;
+    CHECK(z1_present_display(&h, 0, &f) == HWC2_ERROR_NONE);
+    CHECK(commits == 3); CHECK(usleep_calls == 2);
+    CHECK(commit_flags == (std::vector<uint32_t>{
+        DRM_MODE_ATOMIC_NONBLOCK, DRM_MODE_ATOMIC_NONBLOCK, DRM_MODE_ATOMIC_NONBLOCK}));
+}
+static void present_ebusy_falls_back_to_sync() {
+    z1_hwc2 h{}; setup_display(h); layer(h, 1, -1);
+    commit_ebusy = 4; int32_t f = -1;
+    CHECK(z1_present_display(&h, 0, &f) == HWC2_ERROR_NONE);
+    CHECK(commits == 5); CHECK(usleep_calls == 4);
+    CHECK(commit_flags == (std::vector<uint32_t>{
+        DRM_MODE_ATOMIC_NONBLOCK, DRM_MODE_ATOMIC_NONBLOCK,
+        DRM_MODE_ATOMIC_NONBLOCK, DRM_MODE_ATOMIC_NONBLOCK, 0u}));
+}
+static void static_layer_empty_damage_skips_copy_and_keeps_slot() {
+    z1_hwc2 h{}; setup_display(h); layer(h, 1, -1);
+    hwc_rect_t empty_r{0, 0, 0, 0};
+    hwc_rect_t dirty_r{0, 0, 10, 10};
+    hwc_region_t empty_dmg{1, &empty_r};
+    hwc_region_t dirty_dmg{1, &dirty_r};
+    int32_t f = -1;
+
+    CHECK(z1_present_display(&h, 0, &f) == HWC2_ERROR_NONE);
+    CHECK(small_copies == 1); CHECK(h.copy_skipped == 0);
+    CHECK(h.layers[1].copy_slot == 1); CHECK(programmed[0].first == 33);
+
+    CHECK(z1_set_layer_surface_damage(&h, 0, 1, empty_dmg) == HWC2_ERROR_NONE);
+    CHECK(z1_set_layer_buffer(&h, 0, 1, &handle, -1) == HWC2_ERROR_NONE);
+    steps = {{1, POLLIN, 0, 0}}; step_index = 0; programmed.clear();
+    CHECK(z1_present_display(&h, 0, &f) == HWC2_ERROR_NONE);
+    CHECK(small_copies == 1); CHECK(h.copy_skipped == 1);
+    CHECK(h.layers[1].copy_slot == 1); CHECK(programmed[0].first == 33);
+
+    CHECK(z1_set_layer_surface_damage(&h, 0, 1, dirty_dmg) == HWC2_ERROR_NONE);
+    steps = {{1, POLLIN, 0, 0}}; step_index = 0; programmed.clear();
+    CHECK(z1_present_display(&h, 0, &f) == HWC2_ERROR_NONE);
+    CHECK(small_copies == 2); CHECK(h.copy_skipped == 1);
+    CHECK(h.layers[1].copy_slot == 0); CHECK(programmed[0].first == 34);
+}
+static void layer_cache_invalidates_on_handle_fence_or_zero_damage() {
+    z1_hwc2 h{}; setup_display(h); layer(h, 1, -1);
+    z1_handle handle2 = handle;
+    hwc_rect_t empty_r{0, 0, 0, 0};
+    hwc_region_t empty_dmg{1, &empty_r};
+    hwc_region_t zero_dmg{0, nullptr};
+    int32_t f = -1;
+
+    CHECK(z1_present_display(&h, 0, &f) == HWC2_ERROR_NONE);
+    CHECK(small_copies == 1);
+
+    /* New buffer handle must re-copy even if damage stays empty. */
+    CHECK(z1_set_layer_surface_damage(&h, 0, 1, empty_dmg) == HWC2_ERROR_NONE);
+    CHECK(z1_set_layer_buffer(&h, 0, 1, &handle2, -1) == HWC2_ERROR_NONE);
+    steps = {{1, POLLIN, 0, 0}}; step_index = 0;
+    CHECK(z1_present_display(&h, 0, &f) == HWC2_ERROR_NONE);
+    CHECK(small_copies == 2);
+
+    /* Reusing same handle with an acquire_fence must invalidate cache. */
+    CHECK(z1_set_layer_surface_damage(&h, 0, 1, empty_dmg) == HWC2_ERROR_NONE);
+    CHECK(z1_set_layer_buffer(&h, 0, 1, &handle2, 15) == HWC2_ERROR_NONE);
+    steps = {{1, POLLIN, 0, 0}, {1, POLLIN, 0, 0}}; step_index = 0;
+    CHECK(z1_present_display(&h, 0, &f) == HWC2_ERROR_NONE);
+    CHECK(small_copies == 3);
+
+    /* HWC2 spec: 0 damage rects means whole buffer modified. */
+    CHECK(z1_set_layer_surface_damage(&h, 0, 1, empty_dmg) == HWC2_ERROR_NONE);
+    CHECK(z1_set_layer_surface_damage(&h, 0, 1, zero_dmg) == HWC2_ERROR_NONE);
+    steps = {{1, POLLIN, 0, 0}}; step_index = 0;
+    CHECK(z1_present_display(&h, 0, &f) == HWC2_ERROR_NONE);
+    CHECK(small_copies == 4);
+}
+static void client_target_empty_damage_skips_copy_and_invalidates_on_dirty() {
+    z1_hwc2 h{}; setup_display(h); h.client_expected = true; h.client_target = &handle;
+    hwc_rect_t empty_r{0, 0, 0, 0};
+    hwc_rect_t dirty_r{0, 0, 8, 8};
+    hwc_region_t empty_dmg{1, &empty_r};
+    hwc_region_t dirty_dmg{1, &dirty_r};
+    int32_t f = -1;
+
+    CHECK(z1_present_display(&h, 0, &f) == HWC2_ERROR_NONE);
+    CHECK(copies == 1); CHECK(h.copy_skipped == 0);
+    CHECK(h.client_copy_slot == 1); CHECK(programmed[0].first == 32);
+
+    CHECK(z1_set_client_target(&h, 0, &handle, -1, 0, empty_dmg) == HWC2_ERROR_NONE);
+    steps = {{1, POLLIN, 0, 0}}; step_index = 0; programmed.clear();
+    CHECK(z1_present_display(&h, 0, &f) == HWC2_ERROR_NONE);
+    CHECK(copies == 1); CHECK(h.copy_skipped == 1);
+    CHECK(h.client_copy_slot == 1); CHECK(programmed[0].first == 32);
+
+    CHECK(z1_set_client_target(&h, 0, &handle, -1, 0, dirty_dmg) == HWC2_ERROR_NONE);
+    steps = {{1, POLLIN, 0, 0}}; step_index = 0; programmed.clear();
+    CHECK(z1_present_display(&h, 0, &f) == HWC2_ERROR_NONE);
+    CHECK(copies == 2); CHECK(h.copy_skipped == 1);
+    CHECK(h.client_copy_slot == 0); CHECK(programmed[0].first == 33);
+}
 int main() {
     struct Test { const char *name; void (*run)(); };
 #define CASE(x) {#x, x}
@@ -575,7 +689,12 @@ int main() {
         CASE(plane_failure_never_commits), CASE(out_fence_property_failure_never_commits),
         CASE(fallback_preserves_prepared_small_crop), CASE(copies_release_sources_without_waiting_for_scanout),
         CASE(readable_failed_sync_is_not_completion), CASE(readable_pending_sync_is_not_completion),
-        CASE(sync_info_error_propagates), CASE(sync_info_interrupt_retries), CASE(host_real_poll)
+        CASE(sync_info_error_propagates), CASE(sync_info_interrupt_retries), CASE(host_real_poll),
+        CASE(present_uses_nonblock_when_modeset_done), CASE(present_retries_ebusy_nonblock),
+        CASE(present_ebusy_falls_back_to_sync),
+        CASE(static_layer_empty_damage_skips_copy_and_keeps_slot),
+        CASE(layer_cache_invalidates_on_handle_fence_or_zero_damage),
+        CASE(client_target_empty_damage_skips_copy_and_invalidates_on_dirty)
     };
     int failed = 0;
     for (const auto &t : tests) {

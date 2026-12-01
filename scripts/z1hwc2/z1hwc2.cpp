@@ -410,6 +410,15 @@ struct z1_layer {
 	z1_dumb staging[2];	/* HAL-owned scanout, padded to the KMS minimum */
 	int copy_slot;
 	bool lost_fb;		/* present had to skip it: force CLIENT next */
+	bool damage_is_empty;	/* latest setLayerSurfaceDamage was [0,0,0,0] */
+	bool staging_synced;	/* staging[copy_slot ^ 1] matches last_copied_* */
+	buffer_handle_t last_copied_handle;
+	int last_copied_fd;
+	int last_copied_w;
+	int last_copied_h;
+	int last_copied_stride;
+	int last_copied_format;
+	int last_copied_offset;
 	z1_fb fb;
 };
 
@@ -503,6 +512,15 @@ struct z1_hwc2 : public hwc2_device_t {
 	z1_fb client_fb;
 	int client_copy_slot;
 	z1_dumb shadow[2];
+	bool client_damage_empty;
+	bool client_synced;
+	buffer_handle_t last_client_handle;
+	int last_client_fd;
+	int last_client_w;
+	int last_client_h;
+	int last_client_stride;
+	int last_client_format;
+	int last_client_offset;
 
 	/* drm */
 	int drm_fd;
@@ -575,6 +593,7 @@ struct z1_hwc2 : public hwc2_device_t {
 	uint64_t copy_calls;
 	uint64_t copy_ok;
 	uint64_t copy_fail;
+	uint64_t copy_skipped;
 	uint64_t copy_bytes;
 	uint64_t copy_wall_ns;
 	uint64_t copy_cpu_ns;
@@ -1444,6 +1463,21 @@ static int commit_with_fence(z1_hwc2 *h, drmModeAtomicReq *req,
 		errno = EINVAL;
 		return -1;
 	}
+	if (flags & DRM_MODE_ATOMIC_ALLOW_MODESET)
+		return drmModeAtomicCommit(h->drm_fd, req, flags, h);
+
+	/* Page flips run nonblocking so SurfaceFlinger does not stall 9+ ms per
+	 * frame waiting for vblank. Retry briefly on -EBUSY (OUT_FENCE signals
+	 * slightly before flip_done) and fall back synchronously if still busy. */
+	uint32_t nb_flags = flags | DRM_MODE_ATOMIC_NONBLOCK;
+	for (int attempt = 0; attempt < 4; attempt++) {
+		*fence = -1;
+		int ret = drmModeAtomicCommit(h->drm_fd, req, nb_flags, h);
+		if (ret == 0 || errno != EBUSY)
+			return ret;
+		usleep(500);
+	}
+	*fence = -1;
 	return drmModeAtomicCommit(h->drm_fd, req, flags, h);
 }
 
@@ -1535,6 +1569,49 @@ static bool program_plane(z1_hwc2 *h, drmModeAtomicReq *req, int idx,
 	return ok;
 }
 
+static bool region_is_empty_damage(hwc_region_t damage)
+{
+	if (damage.numRects != 1 || !damage.rects)
+		return false;
+	const hwc_rect_t &r = damage.rects[0];
+	return r.left == 0 && r.top == 0 && r.right == 0 && r.bottom == 0;
+}
+
+static bool handle_matches_cached(const z1_handle *gh, buffer_handle_t cur,
+				  buffer_handle_t cached_handle, int fd, int w,
+				  int hgt, int stride, int format, int offset)
+{
+	return gh && cur && cur == cached_handle &&
+	       gh->magic == Z1_HANDLE_MAGIC && gh->fd == fd &&
+	       gh->width == w && gh->height == hgt &&
+	       gh->stride == stride && gh->format == format &&
+	       gh->offset == offset;
+}
+
+static bool layer_can_reuse_staging(const z1_layer *l)
+{
+	const auto *gh = (const z1_handle *)l->handle;
+	if (!l->staging_synced || !l->damage_is_empty ||
+	    !handle_matches_cached(gh, l->handle, l->last_copied_handle,
+				   l->last_copied_fd, l->last_copied_w,
+				   l->last_copied_h, l->last_copied_stride,
+				   l->last_copied_format, l->last_copied_offset))
+		return false;
+	return l->staging[l->copy_slot ^ 1].fb_id != 0;
+}
+
+static bool client_can_reuse_shadow(const z1_hwc2 *h)
+{
+	const auto *gh = (const z1_handle *)h->client_target;
+	if (!h->client_synced || !h->client_damage_empty ||
+	    !handle_matches_cached(gh, h->client_target, h->last_client_handle,
+				   h->last_client_fd, h->last_client_w,
+				   h->last_client_h, h->last_client_stride,
+				   h->last_client_format, h->last_client_offset))
+		return false;
+	return h->shadow[h->client_copy_slot ^ 1].fb_id != 0;
+}
+
 /* Return a fb_id for the client target, importing it or (fallback) copying
  * it into a local dumb buffer.  0 on success. */
 static int client_target_fb(z1_hwc2 *h, uint32_t *out_fb, uint32_t *out_w,
@@ -1548,6 +1625,14 @@ static int client_target_fb(z1_hwc2 *h, uint32_t *out_fb, uint32_t *out_w,
 	*how = "none";
 	if (!gh)
 		return 0;
+	if (client_can_reuse_shadow(h)) {
+		z1_dumb *cached = &h->shadow[h->client_copy_slot ^ 1];
+		*out_w = (uint32_t)gh->width;
+		*out_h = (uint32_t)gh->height;
+		*out_fb = cached->fb_id;
+		*how = "cached";
+		return 0;
+	}
 	z1_dumb *copy = &h->shadow[h->client_copy_slot];
 	if (copy_into_dumb(h, copy, h->client_target)) {
 		*how = "unusable";
@@ -1951,6 +2036,12 @@ static int32_t z1_set_client_target(hwc2_device_t *d, hwc2_display_t display,
 	 */
 	if (h->client_acquire_fence >= 0)
 		close(h->client_acquire_fence);
+	bool empty_dmg = region_is_empty_damage(damage);
+	bool unchanged = target && target == h->last_client_handle &&
+			 acquire_fence < 0 && empty_dmg;
+	if (!unchanged)
+		h->client_synced = false;
+	h->client_damage_empty = empty_dmg;
 	h->client_acquire_fence = acquire_fence;
 	h->client_target = target;
 	h->client_dataspace = dataspace;
@@ -1981,6 +2072,12 @@ static int32_t z1_set_layer_buffer(hwc2_device_t *d, hwc2_display_t display,
 
 	if (l->fb.handle != buffer && l->fb.fb_id)
 		fb_forget(h, &l->fb);
+	bool unchanged = buffer && buffer == l->last_copied_handle &&
+			 acquire_fence < 0 && l->damage_is_empty;
+	if (!unchanged)
+		l->staging_synced = false;
+	if (!buffer || buffer != l->handle || acquire_fence >= 0)
+		l->damage_is_empty = false;
 	l->handle = buffer;
 	l->import_failed_fd = -1;
 	if (l->acquire_fence >= 0)
@@ -1995,10 +2092,18 @@ static int32_t z1_set_layer_surface_damage(hwc2_device_t *d,
 					   hwc2_layer_t layer,
 					   hwc_region_t damage)
 {
-	(void)d;
+	z1_hwc2 *h = H(d);
+	z1_layer *l = layer_get(h, layer);
+
 	(void)display;
-	(void)layer;
-	(void)damage;
+	if (!l)
+		return HWC2_ERROR_BAD_LAYER;
+	if (region_is_empty_damage(damage)) {
+		l->damage_is_empty = true;
+	} else {
+		l->damage_is_empty = false;
+		l->staging_synced = false;
+	}
 	return HWC2_ERROR_NONE;
 }
 
@@ -2545,10 +2650,14 @@ static int32_t z1_validate_display(hwc2_device_t *d, hwc2_display_t display,
 			(r->type == Z1_POLICY_DEVICE) ? HWC2_COMPOSITION_DEVICE
 						      : HWC2_COMPOSITION_CLIENT;
 
-		if (want != HWC2_COMPOSITION_DEVICE && l->fb.fb_id) {
-			/* Do not pin dma-bufs of layers that the GPU will
-			 * composite. */
-			fb_forget(h, &l->fb);
+		if (want != HWC2_COMPOSITION_DEVICE) {
+			l->staging_synced = false;
+			l->damage_is_empty = false;
+			if (l->fb.fb_id) {
+				/* Do not pin dma-bufs of layers that the GPU will
+				 * composite. */
+				fb_forget(h, &l->fb);
+			}
 		}
 		if (l->composition != want && r->report) {
 			h->changed.push_back(std::make_pair(l->id, (int32_t)want));
@@ -2606,7 +2715,8 @@ static int32_t z1_present_display(hwc2_device_t *d, hwc2_display_t display,
 	z1_hwc2 *h = H(d);
 	drmModeAtomicReq *req;
 	std::vector<z1_layer *> device_layers;
-	std::vector<z1_layer *> scanned;
+	std::vector<std::pair<z1_layer *, z1_dumb *> > scanned;
+	std::vector<z1_layer *> copied_layers;
 	std::vector<int> fence_slots;
 	int32_t commit_fence = -1;
 	uint32_t client_fb = 0;
@@ -2687,6 +2797,7 @@ static int32_t z1_present_display(hwc2_device_t *d, hwc2_display_t display,
 	 * where the validate pass decided that every layer goes to hardware. */
 	if (!h->client_expected) {
 		client_fb = 0;
+		h->client_synced = false;
 		client_how = "unused (all layers on hardware planes)";
 	} else {
 		const z1_handle *cgh = (const z1_handle *)h->client_target;
@@ -2696,13 +2807,18 @@ static int32_t z1_present_display(hwc2_device_t *d, hwc2_display_t display,
 
 		ret = client_target_fb(h, &client_fb, &client_w, &client_h,
 				      &client_how);
-		size_t copy_bytes = !ret && client_fb && cgh
-			? (size_t)client_w * client_h * hal_bpp(cgh->format) : 0;
-		record_copy(h, copy_bytes, wall_start,
-			    read_clock_ns(CLOCK_MONOTONIC), cpu_start,
-			    read_clock_ns(CLOCK_THREAD_CPUTIME_ID), ret);
+		if (!strcmp(client_how, "cached")) {
+			h->copy_skipped++;
+		} else {
+			size_t copy_bytes = !ret && client_fb && cgh
+				? (size_t)client_w * client_h * hal_bpp(cgh->format) : 0;
+			record_copy(h, copy_bytes, wall_start,
+				    read_clock_ns(CLOCK_MONOTONIC), cpu_start,
+				    read_clock_ns(CLOCK_THREAD_CPUTIME_ID), ret);
+		}
 		if (ret != 0 || !client_fb) {
 			h->present_error++;
+			h->client_synced = false;
 			/* A required target may also be absent (success with fb=0).
 			 * Neither failure permits a partial/blank frame commit. */
 			klogf(0, "z1hwc2: required client target unavailable "
@@ -2779,23 +2895,31 @@ static int32_t z1_present_display(hwc2_device_t *d, hwc2_display_t display,
 			   slot < h->plane_count; i++) {
 		z1_layer *l = device_layers[i];
 		auto gh = (const z1_handle *)l->handle;
+		z1_dumb *copy = nullptr;
 
-		uint64_t wall_start = read_clock_ns(CLOCK_MONOTONIC);
-		uint64_t cpu_start = read_clock_ns(CLOCK_THREAD_CPUTIME_ID);
-		int copy_ret = layer_copy_sync(h, l);
-		size_t copy_bytes = !copy_ret
-			? (size_t)gh->width * gh->height * hal_bpp(gh->format) : 0;
+		if (layer_can_reuse_staging(l)) {
+			copy = &l->staging[l->copy_slot ^ 1];
+			h->copy_skipped++;
+		} else {
+			uint64_t wall_start = read_clock_ns(CLOCK_MONOTONIC);
+			uint64_t cpu_start = read_clock_ns(CLOCK_THREAD_CPUTIME_ID);
+			int copy_ret = layer_copy_sync(h, l);
+			size_t copy_bytes = !copy_ret
+				? (size_t)gh->width * gh->height * hal_bpp(gh->format) : 0;
 
-		record_copy(h, copy_bytes, wall_start,
-			    read_clock_ns(CLOCK_MONOTONIC), cpu_start,
-			    read_clock_ns(CLOCK_THREAD_CPUTIME_ID), copy_ret);
-		if (copy_ret) {
-			h->present_error++;
-			l->lost_fb = true;
-			drmModeAtomicFree(req);
-			return HWC2_ERROR_NO_RESOURCES;
+			record_copy(h, copy_bytes, wall_start,
+				    read_clock_ns(CLOCK_MONOTONIC), cpu_start,
+				    read_clock_ns(CLOCK_THREAD_CPUTIME_ID), copy_ret);
+			if (copy_ret) {
+				h->present_error++;
+				l->lost_fb = true;
+				l->staging_synced = false;
+				drmModeAtomicFree(req);
+				return HWC2_ERROR_NO_RESOURCES;
+			}
+			copy = &l->staging[l->copy_slot];
+			copied_layers.push_back(l);
 		}
-		z1_dumb *copy = &l->staging[l->copy_slot];
 		hwc_frect_t whole{};
 		whole.right = (float)gh->width;
 		whole.bottom = (float)gh->height;
@@ -2807,7 +2931,7 @@ static int32_t z1_present_display(hwc2_device_t *d, hwc2_display_t display,
 				  l->alpha, l->blend,
 				  copy->fourcc == DRM_FORMAT_ABGR8888 ||
 					  copy->fourcc == DRM_FORMAT_ARGB8888);
-		scanned.push_back(l);
+		scanned.push_back(std::make_pair(l, copy));
 		slot++;
 	}
 	for (int p = slot; p < h->plane_count; p++)
@@ -2857,9 +2981,10 @@ static int32_t z1_present_display(hwc2_device_t *d, hwc2_display_t display,
 						      HWC2_BLEND_MODE_NONE, false);
 					slot++;
 				}
-				for (z1_layer *l : scanned) {
-					uint32_t fb = l->staging[l->copy_slot].fb_id;
-					uint32_t fmt = l->staging[l->copy_slot].fourcc;
+				for (const auto &entry : scanned) {
+					z1_layer *l = entry.first;
+					uint32_t fb = entry.second->fb_id;
+					uint32_t fmt = entry.second->fourcc;
 					hwc_frect_t small_crop{};
 					auto gh = (const z1_handle *)l->handle;
 					small_crop.right = (float)gh->width;
@@ -2950,10 +3075,34 @@ static int32_t z1_present_display(hwc2_device_t *d, hwc2_display_t display,
 	fence_slots.clear();
 	*out_retire_fence = commit_fence;
 	h->submitted_release.swap(h->pending_release);
-	if (!strcmp(client_how, "copied"))
+	if (!strcmp(client_how, "copied")) {
+		const auto *cgh = (const z1_handle *)h->client_target;
 		h->client_copy_slot ^= 1;
-	for (z1_layer *l : scanned)
+		h->client_synced = (cgh && cgh->magic == Z1_HANDLE_MAGIC);
+		if (h->client_synced) {
+			h->last_client_handle = h->client_target;
+			h->last_client_fd = cgh->fd;
+			h->last_client_w = cgh->width;
+			h->last_client_h = cgh->height;
+			h->last_client_stride = cgh->stride;
+			h->last_client_format = cgh->format;
+			h->last_client_offset = cgh->offset;
+		}
+	}
+	for (z1_layer *l : copied_layers) {
+		const auto *lgh = (const z1_handle *)l->handle;
 		l->copy_slot ^= 1;
+		l->staging_synced = (lgh && lgh->magic == Z1_HANDLE_MAGIC);
+		if (l->staging_synced) {
+			l->last_copied_handle = l->handle;
+			l->last_copied_fd = lgh->fd;
+			l->last_copied_w = lgh->width;
+			l->last_copied_h = lgh->height;
+			l->last_copied_stride = lgh->stride;
+			l->last_copied_format = lgh->format;
+			l->last_copied_offset = lgh->offset;
+		}
+	}
 	(void)complete_commit(h, 0);
 
 	h->last_present_ms = now_ms();
@@ -3074,7 +3223,8 @@ static void z1_dump(hwc2_device_t *d, uint32_t *out_size, char *out_buffer)
 			" client_layers_total=%" PRIu64
 			" direct_import=0 copy_path=1"
 			" copy_calls=%" PRIu64 " copy_ok=%" PRIu64
-			" copy_fail=%" PRIu64 " copy_bytes=%" PRIu64
+			" copy_fail=%" PRIu64 " copy_skipped=%" PRIu64
+			" copy_bytes=%" PRIu64
 			" copy_wall_ns=%" PRIu64 " copy_cpu_ns=%" PRIu64
 			" copy_wall_max_ns=%" PRIu64 " copy_cpu_max_ns=%" PRIu64
 			" copy_bytes_per_sec=%" PRIu64
@@ -3100,7 +3250,7 @@ static void z1_dump(hwc2_device_t *d, uint32_t *out_size, char *out_buffer)
 			h->max_client_layers, h->device_only_frames,
 			h->client_frames, h->device_layers_total,
 			h->client_layers_total, h->copy_calls, h->copy_ok,
-			h->copy_fail, h->copy_bytes, h->copy_wall_ns,
+			h->copy_fail, h->copy_skipped, h->copy_bytes, h->copy_wall_ns,
 			h->copy_cpu_ns, h->copy_wall_max_ns,
 			h->copy_cpu_max_ns, copy_bps, h->acquire_waits,
 			h->acquire_wait_ok, h->acquire_wait_fail,

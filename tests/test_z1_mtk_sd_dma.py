@@ -57,8 +57,11 @@ static int poll(void *reg, u32 *value) {
     return (poll_failure & (1u << (poll_count - 1))) ? -ETIMEDOUT : 0;
 }
 #define readl_poll_timeout_atomic(reg, val, cond, delay, limit) poll(reg, &(val))
-static void msdc_recover_hw(struct msdc_host *host) {
-    assert(host == active_host); recover_count++;
+static int msdc_recover_hw(struct msdc_host *host) {
+    assert(host == active_host); recover_count++; return 0;
+}
+static void msdc_arm_timeout(struct msdc_host *host) {
+    assert(host == active_host && host->data); arm_timeout_count++;
 }
 static void msdc_data_xfer_next(struct msdc_host *host, struct mmc_request *mrq) {
     assert(host == active_host && mrq == host->mrq && !host->data);
@@ -100,10 +103,11 @@ struct msdc_host {
 };
 static struct msdc_host *active_host;
 static unsigned int late_events, poll_failure;
-static int poll_count, stop_count, recover_count, next_count;
+static int poll_count, stop_count, recover_count, arm_timeout_count, next_count;
 #define spin_lock_irqsave(lock, flags) do { (void)(lock); (flags) = 0; } while (0)
 #define spin_unlock_irqrestore(lock, flags) do { (void)(lock); (void)(flags); } while (0)
 #define dev_dbg(...) do {} while (0)
+#define dev_err_ratelimited(...) do {} while (0)
 #define dev_warn_ratelimited(...) do {} while (0)
 '''
 
@@ -119,8 +123,11 @@ static void run_case(bool emmc, u32 events, u32 late, unsigned int timeout,
     struct mmc_request mrq = { .cmd = &cmd }, other = { .cmd = &cmd };
     struct msdc_host host = { .base = registers, .emmc = emmc,
                               .mrq = &mrq, .data = &data };
+    bool extra_reset = completed && (timeout & 2u);
+    bool retained = extra_reset && (timeout & 4u);
+    bool finished = completed && !retained;
     active_host = &host;
-    poll_count = stop_count = recover_count = next_count = 0;
+    poll_count = stop_count = recover_count = arm_timeout_count = next_count = 0;
     late_events = late; poll_failure = timeout;
     *(u32 *)(host.base + MSDC_INTEN) = data_ints_mask | MSDC_INT_SDIOIRQ;
     *(u32 *)(host.base + MSDC_INT) = MSDC_INT_SDIOIRQ;
@@ -132,12 +139,13 @@ static void run_case(bool emmc, u32 events, u32 late, unsigned int timeout,
     assert(stop_count == 0 && host.data == &data);
     msdc_data_xfer_done(&host, events, &mrq, &data);
     assert(data.error == expected_error);
-    assert(next_count == completed && stop_count == completed);
-    assert(poll_count == 2 * completed);
-    assert(recover_count == (completed && !success));
+    assert(stop_count == completed && next_count == finished);
+    assert(poll_count == (completed ? (extra_reset ? 3 : 2) : 0));
+    assert(recover_count == (retained ? 1 : extra_reset ? 2 : (completed && !success)));
+    assert(arm_timeout_count == retained);
     assert(data.bytes_xfered == (completed ? (success ? 4096 : 0) : 99));
     assert(host.error == ((completed && !success) ? REQ_DAT_ERR : 0));
-    if (completed) {
+    if (finished) {
         assert(!host.data);
         assert(*(u32 *)(host.base + MSDC_INTEN) == MSDC_INT_SDIOIRQ);
         if (emmc) assert(*(u32 *)(host.base + MSDC_INT) == MSDC_INT_SDIOIRQ);
@@ -188,6 +196,8 @@ int main(void) {
     run_case(false, MSDC_INT_XFER_COMPL | MSDC_INT_DATCRCERR,
              0, 0, 0, 0, 0, true, true);
     run_case(false, 0, 0, 0, -EILSEQ, 0, -EILSEQ, true, false);
+    run_case(true, MSDC_INT_XFER_COMPL, 0, 6, 0, 0, -ETIMEDOUT, true, false);
+    run_case(true, MSDC_INT_XFER_COMPL, 0, 7, 0, 0, -ETIMEDOUT, true, false);
     printf("DMA completion matrix passed: %u cases plus boundary checks\n", cases);
     return 0;
 }

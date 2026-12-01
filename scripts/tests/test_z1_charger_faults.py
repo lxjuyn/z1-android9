@@ -58,17 +58,8 @@ def require(source, fragment, label):
         raise ValueError(f"missing {label}: {fragment}")
 
 
-def main():
-    workspace = Path(__file__).resolve().parents[3]
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--charger-source",
-        type=Path,
-        default=workspace / "fork_linux/drivers/power/supply/z1_charger.c",
-    )
-    args = parser.parse_args()
-
-    source = args.charger_source.read_text()
+def build_harness(source):
+    """Compile the actual driver functions; shared by independent regressions."""
     for fragment, label in (
         ("bool disable_pending;", "pending-cleanup state"),
         ("bool stopping;", "stop-state guard"),
@@ -100,6 +91,10 @@ def main():
     functions = "\n\n".join(
         extract_function(source, signature)
         for signature in (
+            *[signature for signature in (
+                "static int z1_charger_check_faults(",
+                "static void z1_charger_record_feed(",
+            ) if signature in source],
             "static int z1_charger_read_online(",
             "static int z1_charger_read_batsns_uv(",
             "static int z1_charger_read_vcdt_mv(",
@@ -161,6 +156,16 @@ def main():
         "Z1_BATTERY_PSY_NAME",
     )
     defines = "\n".join(extract_define(source, name) for name in define_names)
+    for name in (
+        "Z1_CHR_CON0_VCDT_HV_DET", "Z1_CHR_CON6_VBAT_OV_DET",
+        "Z1_CHR_CON7_BATON_UNDET", "Z1_CHARGER_WDT_WARN_MS",
+        "Z1_FAULT_INPUT_OV", "Z1_FAULT_BATTERY_OV",
+        "Z1_FAULT_BATTERY_ABSENT", "Z1_FAULT_HW_STOP",
+    ):
+        if re.search(rf"^#define\s+{name}\b", source, re.MULTILINE):
+            defines += "\n" + extract_define(source, name)
+    if "static int z1_charger_check_faults(" in source:
+        defines += "\n#define Z1_HAS_SAFETY_LATCH 1\n"
     # Archived pre-fix drivers used this incorrect CON1 alias. Keep them
     # compilable so the behavioral preservation test exposes the wrong target.
     if re.search(r"^#define\s+Z1_CHR_CON1_VCDT_HV_EN\b", source, re.MULTILINE):
@@ -177,6 +182,17 @@ def main():
 #include <string.h>
 
 typedef int64_t s64;
+typedef uint64_t u64;
+#define NSEC_PER_MSEC 1000000ULL
+static u64 mock_time_ms;
+static u64 ktime_get_boottime_ns(void)
+{
+	return mock_time_ms * NSEC_PER_MSEC;
+}
+static inline u64 div_u64(u64 dividend, uint32_t divisor)
+{
+	return dividend / divisor;
+}
 struct device { int unused; };
 struct delayed_work { int unused; };
 struct iio_channel { int unused; };
@@ -268,6 +284,10 @@ struct regmap {
 	int fault_error;
 	int drop_master_updates;
 	unsigned int master_sticky_mask;
+	int change_at;
+	unsigned int change_reg;
+	unsigned int change_set;
+	unsigned int change_clear;
 };
 
 static struct regmap map;
@@ -298,6 +318,10 @@ static void record_operation(enum operation_kind kind, unsigned int reg,
 			     unsigned int mask, unsigned int val)
 {
 	int index = map.operation_count++;
+	/* An asynchronous hardware status change between two bus accesses. */
+	if (index == map.change_at)
+		map.regs[map.change_reg] =
+			(map.regs[map.change_reg] & ~map.change_clear) | map.change_set;
 
 	if (index < MAX_OPERATIONS) {
 		map.operations[index].kind = kind;
@@ -447,6 +471,7 @@ static void reset_harness(void)
 	memset(&map, 0, sizeof(map));
 	map.fault_at = -1;
 	map.second_fault_at = -1;
+	map.change_at = -1;
 	map.fault_error = -EIO;
 	/* A reset mock has normal hardware; fault tests opt into sticky bits. */
 	map.master_sticky_mask = 0;
@@ -464,6 +489,7 @@ static void reset_harness(void)
 	cancel_calls = 0;
 	lifecycle_charger = NULL;
 	lifecycle_checks = 0;
+	mock_time_ms = 0;
 }
 
 static void reset_charger(struct z1_charger *chg)
@@ -615,7 +641,11 @@ static void test_enable_master_readback(void)
 			BIT(Z1_CHR_CON0_RGS_CHRDET_SHIFT);
 		map.master_sticky_mask = sticky[i];
 		CHECK(z1_charger_enable(&chg) == -EIO);
-		CHECK(count_operations(OP_READ, MT6323_CHR_CON0) == 3);
+#ifdef Z1_HAS_SAFETY_LATCH
+	CHECK(count_operations(OP_READ, MT6323_CHR_CON0) == 5);
+#else
+	CHECK(count_operations(OP_READ, MT6323_CHR_CON0) == 3);
+#endif
 		{
 			int j, master_writes = 0;
 			for (j = 0; j < map.operation_count && j < MAX_OPERATIONS; j++)
@@ -905,6 +935,7 @@ static void test_pending_cleanup_precedes_policy(void)
 	chg.charging = true;
 	chg.disable_pending = true;
 	map.regs[MT6323_CHR_CON0] =
+		BIT(Z1_CHR_CON0_RGS_CHRDET_SHIFT) |
 		Z1_CHR_CON0_CHR_EN | Z1_CHR_CON0_CSDAC_EN;
 	battery_present = 1;
 	map.fault_at = 0;
@@ -919,6 +950,7 @@ static void test_pending_cleanup_precedes_policy(void)
 	chg.charging = true;
 	chg.disable_pending = true;
 	map.regs[MT6323_CHR_CON0] =
+		BIT(Z1_CHR_CON0_RGS_CHRDET_SHIFT) |
 		Z1_CHR_CON0_CHR_EN | Z1_CHR_CON0_CSDAC_EN;
 	battery_present = 1;
 	z1_charger_apply(&chg, true);
@@ -941,7 +973,14 @@ static void test_enable_failure_rolls_back(void)
 	int i;
 
 	reset_charger(&chg);
+	map.regs[MT6323_CHR_CON0] = BIT(5);
+#ifdef Z1_HAS_SAFETY_LATCH
+	battery_present = 1;
+	z1_charger_apply(&chg, true);
+	CHECK(chg.charging);
+#else
 	CHECK(z1_charger_enable(&chg) == 0);
+#endif
 	baseline_count = map.operation_count;
 	memcpy(baseline, map.operations, sizeof(baseline));
 	failure_index = -1;
@@ -977,6 +1016,38 @@ static void test_enable_failure_rolls_back(void)
 	puts("PASS partial-enable-rollback-and-pending-retry");
 }
 
+#ifdef Z1_HAS_SAFETY_LATCH
+static void test_existing_charge_heartbeat_faults(void)
+{
+	struct z1_charger chg;
+	int i;
+
+	/* Three status reads and four feed operations: every failure stops
+	 * immediately, instead of waiting for a later poll to attempt stop.
+	 */
+	for (i = 0; i < 7; i++) {
+		reset_charger(&chg);
+		chg.charging = true;
+		chg.bat_psy = &battery;
+		map.regs[MT6323_CHR_CON0] = BIT(5) | BIT(3) | BIT(4);
+		map.fault_at = i;
+		z1_charger_apply(&chg, true);
+		CHECK(!chg.charging);
+		CHECK(!chg.disable_pending);
+		check_operation(i + 1, OP_UPDATE, MT6323_CHR_CON0);
+		CHECK(!(map.regs[MT6323_CHR_CON13] & Z1_CHR_CON13_CHRWDT_EN));
+	}
+	reset_charger(&chg);
+	chg.charging = true;
+	chg.bat_psy = &battery;
+	map.regs[MT6323_CHR_CON0] = BIT(5) | BIT(4);
+	z1_charger_apply(&chg, true);
+	CHECK(!chg.charging);
+	CHECK(!chg.disable_pending);
+	CHECK(chg.fault_latched & Z1_FAULT_HW_STOP);
+	puts("PASS heartbeat-readback-feed-errors-stop-and-latch-HW-cutoff");
+}
+#else
 static void test_existing_charge_heartbeat_faults(void)
 {
 	struct z1_charger chg;
@@ -1016,6 +1087,8 @@ static void test_existing_charge_heartbeat_faults(void)
 
 	puts("PASS heartbeat-readback-and-feed-faults");
 }
+
+#endif
 
 static void test_unreadable_temperature_stops_charge(void)
 {
@@ -1066,7 +1139,11 @@ static void test_update_faults(void)
 	CHECK(!chg.charging);
 	CHECK(!chg.disable_pending);
 	CHECK(map.operation_count == 6);
+#ifdef Z1_HAS_SAFETY_LATCH
+	CHECK(power_supply_changes == 1);
+#else
 	CHECK(power_supply_changes == 0);
+#endif
 
 	reset_charger(&chg);
 	map.regs[MT6323_CHR_CON0] =
@@ -1375,6 +1452,10 @@ int main(void)
         .replace("CHARGER_FUNCTIONS", functions)
     )
 
+    return harness
+
+
+def run_harness(harness, arguments=None):
     with tempfile.TemporaryDirectory(prefix="z1_charger_fault_test_") as temp:
         c_file = Path(temp) / "z1_charger_fault_test.c"
         executable = Path(temp) / "z1_charger_fault_test"
@@ -1387,13 +1468,34 @@ int main(void)
                 "-Wextra",
                 "-Werror",
                 "-Wno-unused-parameter",
+                "-Wno-unused-function",
                 str(c_file),
                 "-o",
                 str(executable),
             ],
             check=True,
         )
-        subprocess.run([str(executable)], check=True)
+        if arguments is None:
+            subprocess.run([str(executable)], check=True)
+        else:
+            failures = []
+            for argument in arguments:
+                result = subprocess.run([str(executable), argument])
+                if result.returncode:
+                    failures.append(argument)
+            if failures:
+                raise AssertionError(f"failed behavioral cases: {failures}")
+
+
+def main():
+    workspace = Path(__file__).resolve().parents[3]
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--charger-source", type=Path,
+        default=workspace / "fork_linux/drivers/power/supply/z1_charger.c",
+    )
+    args = parser.parse_args()
+    run_harness(build_harness(args.charger_source.read_text()))
 
 
 if __name__ == "__main__":

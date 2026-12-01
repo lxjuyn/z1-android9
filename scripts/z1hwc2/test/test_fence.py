@@ -46,12 +46,17 @@ def main():
         definitions.append(re.search(r'^struct ' + name + r'\b[^{}]*\{.*?^\};', src, re.M | re.S).group(0))
     bodies = re.search(r'^static z1_mutex present_stats_lock;\nstatic z1_mutex vsync_stats_lock;', src, re.M).group(0) + '\n'
     bodies += '\n\n'.join(function(src, name) for name in
-                         ('now_ms', 'read_clock_ns', 'elapsed_ns', 'record_copy',
+                         ('now_ms', 'read_clock_ns', 'elapsed_ns', 'fb_forget',
+                          'layer_get', 'region_is_empty_damage',
+                          'handle_matches_cached', 'layer_can_reuse_staging',
+                          'client_can_reuse_shadow', 'record_copy',
                           'record_acquire_wait', 'record_commit',
                           'wait_fence', 'complete_commit', 'close_fence_slots',
                           'reserve_fence_slots', 'commit_with_fence',
-                          'client_target_fb', 'z1_get_release_fences',
-                          'z1_present_display', 'z1_dump'))
+                          'client_target_fb', 'z1_set_client_target',
+                          'z1_set_layer_buffer', 'z1_set_layer_surface_damage',
+                          'z1_get_release_fences', 'z1_present_display',
+                          'z1_dump'))
     template = (here / 'test_fence_mock.cpp').read_text()
     generated = template.replace('/* PRODUCTION_TYPES */', '\n\n'.join(definitions))
     generated = generated.replace('/* PRODUCTION_FUNCTIONS */', bodies)
