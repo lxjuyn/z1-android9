@@ -22,7 +22,8 @@ spec.loader.exec_module(module)
 
 class Session:
     def __init__(self, *, corrupt=False, lose_dispatch=False, root=False,
-                 stale_result=False, drop_result=False):
+                 stale_result=False, drop_result=False, root_delay=.08,
+                 incomplete_result=False):
         self.temp = tempfile.TemporaryDirectory()
         self.directory = Path(self.temp.name)
         self.stage = self.directory / "stageWithw"
@@ -39,9 +40,14 @@ class Session:
         self.corrupt, self.corrupted = corrupt, False
         self.lose_dispatch, self.root_enabled = lose_dispatch, root
         self.drop_result = drop_result
+        self.root_delay, self.incomplete_result = root_delay, incomplete_result
+        self.root_transform = self.before_readback = self.capture_transform = None
+        self.probes, self.readbacks = 0, 0
         self.wire, self.dispatched, self.dispatch_tag = [], 0, None
         if stale_result:
-            (self.stage / "out.txt").write_text("stale_receipt\nfalse_success\n###RC=0 ###DONE\n")
+            data = (stale_result if isinstance(stale_result, bytes) else
+                    b"stale_receipt\nfalse_success\n###RC=0 ###DONE\n")
+            (self.stage / "out.txt").write_bytes(data)
         self.threads = [threading.Thread(target=self.input, daemon=True),
                         threading.Thread(target=self.capture, daemon=True),
                         threading.Thread(target=self.daemon, daemon=True)]
@@ -62,6 +68,12 @@ class Session:
                 self.wire.append(line)
                 # Actual regression boundary: uppercase folding and lost 'w'.
                 line = line.lower().replace(b"w", b"")
+                if b'tail -c 64 "$o"' in line:
+                    self.probes += 1
+                if b'3< "$o"' in line:
+                    self.readbacks += 1
+                    if self.before_readback:
+                        self.before_readback(self)
                 if (b'; sh "$p";' in line or b'&& ln "$p" "$c";' in line):
                     self.dispatched += 1
                     self.dispatch_tag = line.split(b";", 1)[0][2:]
@@ -84,6 +96,8 @@ class Session:
             if (self.lose_dispatch and self.dispatch_tag and
                     line.strip() == self.dispatch_tag + b"_end"):
                 continue
+            if self.capture_transform:
+                line = self.capture_transform(line)
             self.output.write(line)
 
     def daemon(self):
@@ -95,13 +109,21 @@ class Session:
                     cmd.rename(claimed)
                 except FileNotFoundError:
                     continue
-                # Let the first host poll encounter the deliberately stale result.
-                time.sleep(.08)
                 result = subprocess.run(["bash", str(claimed)], capture_output=True)
+                data = (result.stdout + result.stderr +
+                        f"###RC={result.returncode} ###DONE\n".encode())
+                if self.root_transform:
+                    data = self.root_transform(data)
+                if self.incomplete_result:
+                    # Includes a plausible trailer inside the unfinished body.
+                    # The final line still cannot complete the current request.
+                    (self.stage / "out.txt").write_bytes(
+                        result.stdout + b"###RC=0 ###DONE\nstill running\n")
+                # Let host polls see old or current but unfinished output.
+                time.sleep(self.root_delay)
                 if not self.drop_result:
                     temp = self.stage / "out.tmp"
-                    temp.write_bytes(result.stdout + result.stderr +
-                                     f"###RC={result.returncode} ###DONE\n".encode())
+                    temp.write_bytes(data)
                     temp.replace(self.stage / "out.txt")
                 claimed.unlink()
             time.sleep(.01)
@@ -210,6 +232,227 @@ class HexTransportTests(unittest.TestCase):
             self.assertEqual(session.dispatched, 1)
         finally:
             session.close()
+
+    def test_huge_stale_output_is_not_transmitted_on_each_poll(self):
+        stale = b"stale_receipt\n" + b"oldw_result" * (600 * 1024) + b"\n###RC=0 ###DONE\n"
+        session = Session(root=True, stale_result=stale, root_delay=.65)
+        try:
+            result = session.run(["--rootcmd", "echo ROOTw_OK"], wait=2)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(b"ROOTw_OK", result.stdout)
+            self.assertNotIn(b"oldw_result", session.log.read_bytes())
+            self.assertGreaterEqual(session.probes, 3)
+            self.assertEqual(session.readbacks, 1)
+            self.assertLess(session.log.stat().st_size, 30000)
+            self.assertEqual(session.dispatched, 1)
+        finally:
+            session.close()
+
+    def test_current_unfinished_output_is_only_probed(self):
+        session = Session(root=True, incomplete_result=True, drop_result=True)
+        try:
+            result = session.run(["--rootcmd", "echo CURRENTw_PENDING"], wait=.45)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"dispatched once, not replaying", result.stderr)
+            self.assertEqual(session.readbacks, 0)
+            self.assertGreaterEqual(session.probes, 2)
+            self.assertEqual(session.dispatched, 1)
+        finally:
+            session.close()
+
+    def test_unfinished_current_output_then_atomic_completion(self):
+        session = Session(root=True, incomplete_result=True, root_delay=.45)
+        try:
+            result = session.run(["--rootcmd", "echo CURRENTw_DONE; exit 17"], wait=1)
+            self.assertEqual(result.returncode, 17, result.stderr)
+            self.assertIn(b"CURRENTw_DONE", result.stdout)
+            self.assertNotIn(b"still running", result.stdout)
+            self.assertEqual(session.readbacks, 1)
+            self.assertEqual(session.dispatched, 1)
+        finally:
+            session.close()
+
+    def test_root_binary_result_survives_corrupting_literal_w_console(self):
+        session = Session(root=True)
+        session.capture_transform = lambda line: line.replace(b"w", b"\xff")
+        try:
+            data = bytes(range(256)) + b"UpperwW\x00\xff\n"
+            command = "printf '" + module.hex_string(data) + "'"
+            result = session.run(["--rootcmd", command], wait=2)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(data, result.stdout)
+            self.assertEqual(session.readbacks, 1)
+            for line in session.wire:
+                self.assertIsNone(re.search(rb"[A-Zw]", line), line)
+        finally:
+            session.close()
+
+    def test_corrupt_root_receipt_cannot_complete(self):
+        session = Session(root=True)
+        session.root_transform = lambda data: b"bad_receipt\n" + data.split(b"\n", 1)[1]
+        try:
+            result = session.run(["--rootcmd", "echo ROOTw_OK"])
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(session.readbacks, 0)
+            self.assertEqual(session.dispatched, 1)
+        finally:
+            session.close()
+
+    def test_result_replaced_or_truncated_after_completed_probe_is_rejected(self):
+        for change in ("replace", "truncate"):
+            with self.subTest(change=change):
+                session = Session(root=True)
+                def mutate(current):
+                    path = current.stage / "out.txt"
+                    if change == "replace":
+                        other = current.stage / "replacement"
+                        other.write_bytes(b"wrong_receipt\nfalse_success\n###RC=0 ###DONE\n")
+                        other.replace(path)
+                    else:
+                        path.write_bytes(path.read_bytes()[:-5])
+                session.before_readback = mutate
+                try:
+                    result = session.run(["--rootcmd", "echo ROOTw_OK"], wait=1)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(b"receipt or trailer changed", result.stderr)
+                    self.assertEqual(session.readbacks, 1)
+                    self.assertEqual(session.dispatched, 1)
+                finally:
+                    session.close()
+
+    def test_corrupt_hex_or_checksum_is_never_accepted(self):
+        for corruption in ("hex", "checksum", "non_ascii"):
+            with self.subTest(corruption=corruption):
+                session = Session(root=True)
+                changed = []
+                def mutate(line):
+                    if session.readbacks and not changed:
+                        if corruption == "checksum" and re.fullmatch(rb"[0-9a-f]{64}  -\n", line):
+                            changed.append(True)
+                            return (b"0" if line[:1] != b"0" else b"1") + line[1:]
+                        if corruption != "checksum" and re.fullmatch(rb"[0-9a-f]{100,}\n", line):
+                            changed.append(True)
+                            return ((b"\xff" if corruption == "non_ascii" else
+                                     b"0" if line[:1] != b"0" else b"1") + line[1:])
+                    return line
+                session.capture_transform = mutate
+                try:
+                    result = session.run(["--rootcmd", "echo ROOTw_RESULT_PADDING_PADDING"], wait=1)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(b"not replaying", result.stderr)
+                    self.assertNotIn(b"UnicodeDecodeError", result.stderr)
+                    self.assertTrue(changed)
+                    self.assertEqual(session.readbacks, 1)
+                    self.assertEqual(session.dispatched, 1)
+                finally:
+                    session.close()
+
+    def test_capture_replaced_or_truncated_aborts_without_replay(self):
+        for change in ("replace", "truncate"):
+            with self.subTest(change=change):
+                session = Session(root=True)
+                def mutate(current):
+                    if change == "replace":
+                        other = current.directory / "replacement.log"
+                        other.write_bytes(current.log.read_bytes())
+                        other.replace(current.log)
+                    else:
+                        current.log.write_bytes(b"")
+                session.before_readback = mutate
+                try:
+                    result = session.run(["--rootcmd", "echo ROOTw_OK"], wait=1)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(b"capture " + change.encode(), result.stderr)
+                    self.assertEqual(session.dispatched, 1)
+                    self.assertEqual(session.readbacks, 1)
+                finally:
+                    session.close()
+
+    def test_oversized_current_result_has_no_full_readback(self):
+        session = Session(root=True)
+        session.root_transform = lambda data: (data.split(b"\n", 1)[0] + b"\n" +
+                                               b"x" * module.MAX_RESULT_BYTES +
+                                               b"\n###RC=0 ###DONE\n")
+        try:
+            result = session.run(["--rootcmd", "echo ROOTw_OK"], wait=1)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"readback failed", result.stderr)
+            self.assertLess(session.log.stat().st_size, 30000)
+            self.assertEqual(session.dispatched, 1)
+            self.assertEqual(session.readbacks, 1)
+        finally:
+            session.close()
+
+    def test_exact_4_mib_result_is_fetched_once_and_byte_exact(self):
+        session = Session(root=True)
+        expected = []
+        def make_boundary(data):
+            prefix = data.split(b"\n", 1)[0] + b"\n"
+            suffix = b"\n###RC=0 ###DONE\n"
+            body = b"wW\x00\xff" * ((module.MAX_RESULT_BYTES - len(prefix) - len(suffix)) // 4)
+            body += b"x" * (module.MAX_RESULT_BYTES - len(prefix) - len(suffix) - len(body))
+            expected.append(prefix + body + suffix)
+            return expected[0]
+        session.root_transform = make_boundary
+        try:
+            result = session.run(["--rootcmd", "echo ROOTw_OK"], wait=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(len(expected[0]), module.MAX_RESULT_BYTES)
+            self.assertEqual(result.stdout, expected[0] + b"\n")
+            self.assertEqual(session.dispatched, 1)
+            self.assertEqual(session.readbacks, 1)
+        finally:
+            session.close()
+
+    def test_in_place_mutation_during_result_transfer_is_rejected(self):
+        session = Session(root=True)
+        session.root_transform = lambda data: (data.split(b"\n", 1)[0] + b"\n" +
+                                               b"x" * (512 * 1024) +
+                                               b"\n###RC=0 ###DONE\n")
+        changed = []
+        def mutate(line):
+            if (session.readbacks and not changed and
+                    re.fullmatch(rb"[0-9a-f]{64}  -\n", line)):
+                changed.append(True)
+                (session.stage / "out.txt").write_bytes(b"truncated mid-transfer\n")
+            return line
+        session.capture_transform = mutate
+        try:
+            result = session.run(["--rootcmd", "echo ROOTw_OK"], wait=2)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"changed during readback", result.stderr)
+            self.assertTrue(changed)
+            self.assertEqual(session.dispatched, 1)
+            self.assertEqual(session.readbacks, 1)
+        finally:
+            session.close()
+
+    def test_corrupt_probe_hex_fails_without_result_fetch(self):
+        session = Session(root=True)
+        changed = []
+        def mutate(line):
+            if (session.probes and not session.readbacks and not changed and
+                    re.fullmatch(rb"(?: [0-9a-f]{2}){1,16}\n", line)):
+                changed.append(True)
+                return b"\xff" + line[1:]
+            return line
+        session.capture_transform = mutate
+        try:
+            result = session.run(["--rootcmd", "echo ROOTw_OK"], wait=1)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"invalid hex", result.stderr)
+            self.assertTrue(changed)
+            self.assertEqual(session.dispatched, 1)
+            self.assertEqual(session.readbacks, 0)
+        finally:
+            session.close()
+
+    def test_malformed_frame_status_stays_fail_closed(self):
+        tag = "z1h123"
+        for body in (b"", b"z1h123_rc=0\nz1h123_rc=0\n", b"z1h123_rc=999\n",
+                     b"z1h123_rc=0\nextra\n"):
+            with self.subTest(body=body), self.assertRaises(module.TransportError):
+                module.parse_frame(b"z1h123_begin\n" + body + b"z1h123_end\n", tag)
 
     def test_full_line_markers_and_new_capture_offset(self):
         tag = "z1h123"

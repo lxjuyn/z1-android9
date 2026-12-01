@@ -41,3 +41,17 @@ uptime696秒快照：load1=0.23，可用内存708924KiB，CPU约154%/200% idle�
 CPU当前min806/max1300MHz，GPU performance416MHz。旧#178 thermal尚未用上一轮新候选，温度值仍需按校准边界看待。后台有WMT/BT reset/retry活动；不在基线尚未配对时同时改radio/CPU/HAL。
 
 待完成：声音页可见控件/反复打开/模式切换；帧统计与受控滑动；区分启动编译与稳态渲染/IO；处理复杂awk诊断崩溃；系统原子安装空间问题及持久化；音频HAL/真实物理耳机与音量；充电/电池/冷开机/TF/基带等旧交接事项继续保留未完成状态。
+
+
+## 17:07后续：解锁期间再次复位，当前需重新进入Android
+
+在用户已明确停止操作的阶段，发送wm dismiss-keyguard、等待2秒、读取焦点、uiautomator dump。日志19631行仍显示StatusBar，1408.868秒出现IUsbRestrict请求，1408.951秒最后binder消息后即PWRAP/Preloader（19669行），RGU STA0。无可完成的请求receipt，未获取UI XML。不能声称声音页已经完成可见/开关实测，也不能把最新复位归咎某个最后打印的binder或Trust接口。
+
+这是本轮在供电/用户动作已说明后由软件发起解锁的失败样本，仍有解锁音效、GPU/UI负载、供电等候选因果。新boot回离线充电mode8，LK充电保持逻辑仍出现；此时无Android shell，已请求一次实体电源键转正常启动。此前Settings bind已随复位撤销，底层APK仍旧版，state原件/candidate留在data。
+
+下一轮最小对照：待正常Android服务就绪，先记录并关闭lockscreen_sounds_enabled（保留原值），保持其它软件/频率/供电不变，再做同样解锁。不能同时切HAL、CPUcap与亮度再声称音效因果。若静音仍复位，优先补渲染/电源边界；若稳定再单独比对音频运行阶段。当前真实物理电池端电压未测，不用OCV差值推导UVLO。
+
+
+## 主机串口结果通道修订（尚待新轮实机请求）
+
+`z1_uart_hex.py` 已改成轮询有界首行receipt/末尾完成状态，不再反复回传旧out.txt；完成后固定文件inode，以一次hex回读并校验前后SHA、实际字节SHA及receipt/trailer。保留一次dispatch、严格marker和默认等待，超时仍不重放。21项真实PTY回归通过，含大旧结果、w字节损坏、4MiB边界、结果/捕获变更与截断。归档 `bridge_backups/products/products_uart_root_receipt_20261201_171316`。此时设备仍在离线充电，新版本尚未执行设备请求，勿记为板测通过。

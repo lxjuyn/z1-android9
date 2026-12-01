@@ -24,6 +24,7 @@ import time
 
 
 DEFAULT_STAGE = "/data/local/tmp/z1stage"
+MAX_RESULT_BYTES = 4 * 1024 * 1024
 
 
 class TransportError(RuntimeError):
@@ -80,12 +81,14 @@ class Writer:
         self.eol = b"\n" if eol == "lf" else b"\r"
         self.fd = self.lock_fd = None
         self.capture_identity = None
+        self.capture_size = None
 
     def __enter__(self):
         cs = self.capture.stat()
         if not stat.S_ISREG(cs.st_mode):
             raise TransportError("capture must be an existing regular append-only file")
         self.capture_identity = (cs.st_dev, cs.st_ino)
+        self.capture_size = cs.st_size
         if not stat.S_ISCHR(os.stat(self.device).st_mode):
             raise TransportError("device must be a character device")
         digest = hashlib.sha256(os.fsencode(os.path.realpath(self.device))).hexdigest()[:24]
@@ -110,6 +113,9 @@ class Writer:
         cs = self.capture.stat()
         if (cs.st_dev, cs.st_ino) != self.capture_identity:
             raise TransportError("capture replaced; refusing stale receipts")
+        if cs.st_size < self.capture_size:
+            raise TransportError("capture truncated; refusing stale receipts")
+        self.capture_size = cs.st_size
         return cs
 
     def send(self, line: str):
@@ -129,7 +135,7 @@ class Writer:
             if self.send_delay:
                 time.sleep(self.send_delay)
 
-    def frame(self, command: str, *, timeout=None):
+    def frame(self, command: str, *, timeout=None, max_output=MAX_RESULT_BYTES):
         tag = token()
         offset = self._capture_stat().st_size
         line = (f"t={tag}; printf '\\n%s_begin\\n' \"$t\"; " + command +
@@ -140,10 +146,13 @@ class Writer:
             if self._capture_stat().st_size < offset:
                 raise TransportError("capture truncated; refusing stale receipts")
             with self.capture.open("rb") as stream:
+                cs = os.fstat(stream.fileno())
+                if (cs.st_dev, cs.st_ino) != self.capture_identity:
+                    raise TransportError("capture replaced; refusing stale receipts")
                 stream.seek(offset)
-                data = stream.read(4 * 1024 * 1024 + 1)
-            if len(data) > 4 * 1024 * 1024:
-                raise TransportError("frame output exceeded 4 MiB")
+                data = stream.read(max_output + 1)
+            if len(data) > max_output:
+                raise TransportError("frame output exceeded its bounded limit")
             parsed = parse_frame(data, tag)
             if parsed is not None:
                 return parsed
@@ -195,6 +204,62 @@ class Writer:
             raise TransportError("installed file checksum mismatch; state unknown")
         return result
 
+    @staticmethod
+    def unhex(data: bytes, limit: int) -> bytes:
+        # Reject corrupted wire bytes before decoding, including non-ASCII and
+        # marker text. od's spaces and newlines are the only permitted padding.
+        if not re.fullmatch(rb"[0-9a-f \t\r\n]*", data):
+            raise TransportError("invalid hex root result; not replaying")
+        compact = re.sub(rb"[ \t\r\n]", b"", data)
+        if len(compact) > 2 * limit or len(compact) % 2:
+            raise TransportError("invalid or oversized hex root result; not replaying")
+        return bytes.fromhex(compact.decode("ascii"))
+
+    @staticmethod
+    def root_trailer(data: bytes):
+        if not data.endswith(b"\n"):
+            return None
+        trailer = data[:-1].rsplit(b"\n", 1)[-1]
+        match = re.fullmatch(rb"###RC=([0-9]{1,3}) ###DONE", trailer)
+        if match is None:
+            return None
+        status = int(match.group(1))
+        if status > 255:
+            raise TransportError("invalid root status")
+        return trailer, status
+
+    def root_readback(self, receipt: bytes, trailer: bytes):
+        # Reopen one pinned inode for each pass, so a concurrent rename cannot
+        # mix two published files. Cap even a concurrently growing file, and
+        # hash before and after the transfer to detect truncation or mutation.
+        command = (assign("l", "-L") + '; (s=$(stat "$l" -c %s /proc/self/fd/3) && '
+                   f'if test "$s" -le {MAX_RESULT_BYTES}; then '
+                   'sha256sum < /proc/self/fd/3 && '
+                   f'head -c {MAX_RESULT_BYTES + 1} /proc/self/fd/3 | '
+                   'od -v "$a" -tx1 | tr -d \' \\n\'; '
+                   'printf \'\\n\'; sha256sum < /proc/self/fd/3; '
+                   'else printf \'oversize\\n\'; exit 1; fi) 3< "$o"')
+        # Hex doubles the bounded result; the extra allowance covers receipts,
+        # checksums and the echoed command, rather than relaxing the raw limit.
+        data, code = self.frame(command, max_output=2 * MAX_RESULT_BYTES + 8192)
+        if code:
+            raise TransportError("root result readback failed; dispatched once, not replaying")
+        records = data.splitlines()
+        checksum = re.compile(rb"([0-9a-f]{64})  -")
+        if len(records) != 3:
+            raise TransportError("missing or ambiguous root readback; not replaying")
+        before, after = checksum.fullmatch(records[0]), checksum.fullmatch(records[2])
+        if before is None or after is None or before.group(1) != after.group(1):
+            raise TransportError("root result changed during readback; not replaying")
+        result = self.unhex(records[1], MAX_RESULT_BYTES)
+        if hashlib.sha256(result).hexdigest().encode() != before.group(1):
+            raise TransportError("root result checksum mismatch; not replaying")
+        final = self.root_trailer(result)
+        if (not result.startswith(receipt + b"\n") or final is None or
+                final[0] != trailer):
+            raise TransportError("root result receipt or trailer changed; not replaying")
+        return result, final[1]
+
     def root_command(self, payload: bytes):
         receipt = token() + "_receipt"
         script = f"printf '%s\\n' '{receipt}'\n".encode() + payload
@@ -206,22 +271,22 @@ class Writer:
         self.checked(assign("c", self.stage + "/cmd.sh") + "; " +
                      assign("d", self.stage + "/cmd.run") +
                      '; test ! -e "$d" && test ! -e "$c" && ln "$p" "$c"')
-        self.checked(assign("o", self.stage + "/out.txt"))
+        self.checked(assign("o", self.stage + "/out.txt") + "; " + assign("a", "-An"))
+        expected = receipt.encode() + b"\n"
+        # Read only a fixed prefix and suffix. Stale output, a huge first/last
+        # line and an unfinished current result never traverse the UART.
+        probe = (f'if test -f "$o" && test "$(head -c {len(expected)} "$o" | '
+                 'od -v "$a" -tx1 | tr -d \' \\n\')" = '
+                 f"'{expected.hex()}'; then tail -c 64 \"$o\" | od -v \"$a\" -tx1; "
+                 "else printf 'pending\\n'; fi")
         deadline = time.monotonic() + self.timeout
         while True:
-            result, code = self.frame('cat "$o" 2>/dev/null')
+            result, code = self.frame(probe)
             if code == 0:
-                lines = result.splitlines()
-                # Published rootd out.txt begins with our uploaded receipt and
-                # ends with the daemon's authoritative status. Stale results
-                # and marker substrings cannot complete this request.
-                if lines and lines[0] == receipt.encode():
-                    trailers = [line for line in lines if re.fullmatch(rb"###RC=[0-9]{1,3} ###DONE", line)]
-                    if trailers and lines[-1] == trailers[-1]:
-                        status = int(trailers[-1].split(b"=", 1)[1].split()[0])
-                        if status > 255:
-                            raise TransportError("invalid root status")
-                        return result, status
+                if result.strip() != b"pending":
+                    completed = self.root_trailer(self.unhex(result, 64))
+                    if completed is not None:
+                        return self.root_readback(receipt.encode(), completed[0])
             if time.monotonic() >= deadline:
                 raise TransportError("root result missing for this receipt; dispatched once, not replaying")
             time.sleep(.2)
