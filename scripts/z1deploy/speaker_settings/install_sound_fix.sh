@@ -4,13 +4,24 @@
 # apply/rollback DIR [APK] atomically replaces the one APK on an already RW system.
 set -eu
 fail() { printf 'Z1_SOUND_FIX_ERROR %s\n' "$*" >&2; exit 1; }
-hash() { sha256sum "$1" | awk '{print $1}'; }
-check() { [ -f "$1" ] && [ ! -L "$1" ] && [ "$(hash "$1")" = "$2" ] || fail "hash/type mismatch: $1"; }
-label() { ls -Zd "$1" | awk '{print $1}'; }
+file_sha256() {
+    digest=$(sha256sum "$1") || return 1
+    digest=${digest%% *}
+    case "$digest" in ''|*[!0-9a-f]*) return 1 ;; esac
+    [ "${#digest}" -eq 64 ] || return 1
+    printf '%s\n' "$digest"
+}
+check() { [ -f "$1" ] && [ ! -L "$1" ] && [ "$(file_sha256 "$1")" = "$2" ] || fail "hash/type mismatch: $1"; }
+label() { context_line=$(ls -Zd "$1") || return 1; printf '%s\n' "${context_line%% *}"; }
 space() {
-    available=$(df -Pk "$1" | awk 'NR == 2 {print $4}')
+    required=$2
+    disk_rows=$(df -Pk "$1") || fail "cannot read free space: $1"
+    read -r fs blocks used available rest <<EOF
+${disk_rows#*
+}
+EOF
     case "$available" in ''|*[!0-9]*) fail "cannot read free space: $1" ;; esac
-    [ "$available" -ge "$2" ] || fail "insufficient free KiB on $1: $available < $2"
+    [ "$available" -ge "$required" ] || fail "insufficient free KiB on $1: $available < $required"
 }
 old=a9f8d0c286bf0ca40928ff4c42adeed238099da71aaa3b3cc6898b5035f3bda4
 new=a738dd209e3acbf929d8c4c34c2080c83afac3cc93849baf812b8641dbaf7af3
@@ -25,7 +36,8 @@ case "$mode" in status|prepare|apply|rollback) ;; *) fail 'mode must be status, 
 [ "$(id -u)" = 0 ] || fail 'root required'
 [ -f "$apk" ] && [ ! -L "$apk" ] || fail 'APK must be an existing regular file'
 if [ "$mode" = status ]; then
-    printf 'Z1_SOUND_FIX_STATUS sha=%s metadata=%s label=%s\n' "$(hash "$apk")" "$(stat -c '%u:%g:%a' "$apk")" "$(label "$apk")"
+    live_hash=$(file_sha256 "$apk") || fail 'cannot hash live APK'
+    printf 'Z1_SOUND_FIX_STATUS sha=%s metadata=%s label=%s\n' "$live_hash" "$(stat -c '%u:%g:%a' "$apk")" "$(label "$apk")"
     exit 0
 fi
 case "$dir:$apk:$patcher" in *'
@@ -68,14 +80,18 @@ if [ "$mode" = apply ]; then
 else
     expected=$new; wanted=$old; source=$state/original.apk
 fi
-if [ "$(hash "$apk")" = "$wanted" ]; then
+if [ "$(file_sha256 "$apk")" = "$wanted" ]; then
     [ "$(stat -c '%u:%g:%a' "$apk")" = 0:0:644 ] && [ "$(label "$apk")" = "$context" ] || fail 'already installed but metadata differs'
     printf 'Z1_SOUND_FIX_UNCHANGED mode=%s sha=%s\n' "$mode" "$wanted"
     exit 0
 fi
 check "$apk" "$expected"
 [ "$(stat -c '%u:%g:%a' "$apk")" = 0:0:644 ] && [ "$(label "$apk")" = "$context" ] || fail 'live metadata changed'
-space "${apk%/*}" 57344
+source_bytes=$(stat -c '%s' "$source") || fail 'cannot read source APK size'
+case "$source_bytes" in ''|*[!0-9]*) fail 'invalid source APK size' ;; esac
+# Keep room for the complete new file alongside the live APK, plus 4 MiB.
+required_kib=$(( (source_bytes + 1023) / 1024 + 4096 ))
+space "${apk%/*}" "$required_kib"
 tmp=${apk}.z1sound.$$
 [ ! -e "$tmp" ] && [ ! -L "$tmp" ] || fail 'temporary destination exists'
 trap 'rm -f "$tmp"' EXIT

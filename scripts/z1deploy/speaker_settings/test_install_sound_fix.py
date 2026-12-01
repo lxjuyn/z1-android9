@@ -23,10 +23,13 @@ import os,sys,pathlib,subprocess
 name=pathlib.Path(sys.argv[0]).name
 if os.environ.get('FAIL')==name: sys.exit(9)
 if name=='id': print('0')
-elif name=='stat': print('0:0:'+subprocess.check_output(['/usr/bin/stat','-c','%a',sys.argv[-1]],text=True).strip())
+elif name=='stat':
+    if sys.argv[2]=='%s': print(pathlib.Path(sys.argv[-1]).stat().st_size)
+    else: print('0:0:'+subprocess.check_output(['/usr/bin/stat','-c','%a',sys.argv[-1]],text=True).strip())
 elif name=='ls': print('u:object_r:system_file:s0 '+sys.argv[-1])
 elif name=='df':
     if os.environ.get('LOW_SPACE')=='1': print('Filesystem 1024-blocks Used Available Capacity Mounted on\\nfixture 100 99 1 99% /')
+    elif os.environ.get('AVAILABLE_KIB'): print('Filesystem 1024-blocks Used Available Capacity Mounted on\\nfixture 999999 0 '+os.environ['AVAILABLE_KIB']+' 0% /')
     else: sys.exit(subprocess.call(['/usr/bin/df']+sys.argv[1:]))
 elif name in ('chcon','chown','sync'): pass
 else: sys.exit(99)
@@ -120,6 +123,38 @@ class InstallerTest(unittest.TestCase):
         self.run_mode('apply', 1)
         self.assertEqual(self.digest(), OLD)
         self.assertEqual(list(self.p.glob('Settings.apk.z1sound.*')), [])
+
+    def test_apply_space_fits_file_plus_reserve(self):
+        self.run_mode('prepare')
+        size = (self.stage/'state/candidate.apk').stat().st_size
+        needed = (size + 1023) // 1024 + 4096
+        self.env['AVAILABLE_KIB'] = str(needed - 1)
+        self.run_mode('apply', 1)
+        self.assertEqual(self.digest(), OLD)
+        self.env['AVAILABLE_KIB'] = str(needed)
+        self.run_mode('apply')
+        self.assertEqual(self.digest(), NEW)
+        self.env['AVAILABLE_KIB'] = '56504'  # actual #178 free KiB
+        self.run_mode('rollback')
+        self.assertEqual(self.digest(), OLD)
+
+    def test_installer_does_not_depend_on_awk(self):
+        awk = self.bin/'awk'
+        awk.write_text('#!/bin/sh\nexit 139\n'); awk.chmod(0o755)
+        self.assertIn(OLD, self.run_mode('status').stdout)
+        self.run_mode('prepare')
+        self.run_mode('apply')
+        self.assertEqual(self.digest(), NEW)
+        self.run_mode('rollback')
+        self.assertEqual(self.digest(), OLD)
+
+    def test_status_rejects_failed_or_malformed_hash(self):
+        sha = self.bin/'sha256sum'
+        sha.write_text('#!/bin/sh\nexit 9\n'); sha.chmod(0o755)
+        self.run_mode('status', 1)
+        self.assertEqual(self.digest(), OLD)
+        sha.write_text('#!/bin/sh\nprintf "bad-hash  file\\n"\n')
+        self.run_mode('status', 1)
 
 
 if __name__ == '__main__':

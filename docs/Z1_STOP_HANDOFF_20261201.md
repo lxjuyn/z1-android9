@@ -1,5 +1,7 @@
 # Z1 暂停交接（2026-12-01）
 
+> **恢复状态更新：** 用户于2026-12-01下午恢复串口实机验证。本文暂停状态属于此前快照；最新设备变化与临时Settings挂载见 [实机验证记录](Z1_LIVE_VALIDATION_20261201.md)。旧封存安装器有Android mksh的hash别名冲突，执行前使用仓库修订版并按现场状态选择prepare/撤回。
+
 > **路径约定与阅读顺序：** `fork_linux/`、`out/`、`mainline_recon/`、`bridge_backups/` 均相对工作区根 `/home/lxj/claude/6572`；裸写的 `docs/`、适配 `scripts/`、`tests/`、`wifi/` 均相对 `z1a9_gpt/`。先看本篇的“本轮保存状态”，再看所接支线；不要一次读完所有旧日志。配套机器索引为 `docs/manifests/Z1_STOP_HANDOFF_STATE_20261201.json`，仅描述暂停状态，不是部署授权或自动执行清单。
 
 > **三分钟恢复摘要：** 当前待处理源码为未验证WIP；最后已知设备#178未被本轮改变；上一轮七份boot已离线封存；本轮没有新增可刷boot。先完成充电/MMC/WMT/电池草稿的测试和review，再做TF。Settings小补丁和已有HAL候选可等用户恢复板测后先验证。复位/冷开机/电池标定/GPS/基带仍未闭环。
