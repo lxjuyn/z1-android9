@@ -2,6 +2,7 @@
 """Write lowercase-only hex frames to the Z1 console; read an existing capture.
 
 No serial reads, stty changes or automatic command retries are performed.
+Only read-only root-result queries may be repeated after transport noise.
 The wire excludes uppercase letters AND 'w', including all encoded paths.
 Examples:
   Z1LOG=<capture> python3 z1_uart_hex.py --cmd 'id'
@@ -31,6 +32,18 @@ class TransportError(RuntimeError):
     pass
 
 
+class FrameError(TransportError):
+    """A damaged or missing frame; repeating a read-only query may recover."""
+
+
+class WireNoise(TransportError):
+    """A rejected sample, never a reason to repeat a dispatched command."""
+
+    def __init__(self, message, *, checksum=None):
+        super().__init__(message)
+        self.checksum = checksum
+
+
 def hex_string(value: bytes) -> str:
     return "".join(f"\\x{x:02x}" for x in value)
 
@@ -55,20 +68,20 @@ def parse_frame(data: bytes, tag: str):
         return None
     last = lines.index(end, first + 1)
     if begin in lines[first + 1:last]:
-        raise TransportError("duplicate begin marker")
+        raise FrameError("duplicate begin marker")
     pattern = re.compile(re.escape(tag.encode()) + rb"_rc=([0-9]{1,3})")
     records = [(i, pattern.fullmatch(line)) for i, line in enumerate(lines[first + 1:last])]
     rc = [(i, m) for i, m in records if m]
     if len(rc) != 1:
-        raise TransportError("missing or ambiguous frame status")
+        raise FrameError("missing or ambiguous frame status")
     index, match = rc[0]
     # The status must be the last nonempty line before the closing marker.
     body = lines[first + 1:last]
     if any(body[index + 1:]):
-        raise TransportError("data after frame status")
+        raise FrameError("data after frame status")
     code = int(match.group(1))
     if code > 255:
-        raise TransportError("invalid frame status")
+        raise FrameError("invalid frame status")
     return b"\n".join(body[:index]), code
 
 
@@ -135,13 +148,17 @@ class Writer:
             if self.send_delay:
                 time.sleep(self.send_delay)
 
-    def frame(self, command: str, *, timeout=None, max_output=MAX_RESULT_BYTES):
+    def frame(self, command: str, *, timeout=None, max_output=MAX_RESULT_BYTES,
+              deadline=None):
         tag = token()
         offset = self._capture_stat().st_size
         line = (f"t={tag}; printf '\\n%s_begin\\n' \"$t\"; " + command +
                 "; r=$?; printf '\\n%s_rc=%s\\n%s_end\\n' \"$t\" \"$r\" \"$t\"")
+        if deadline is not None and time.monotonic() >= deadline:
+            raise FrameError("query deadline expired; not replaying")
         self.send(line)
-        deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
+        if deadline is None:
+            deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
         while True:
             if self._capture_stat().st_size < offset:
                 raise TransportError("capture truncated; refusing stale receipts")
@@ -152,13 +169,13 @@ class Writer:
                 stream.seek(offset)
                 data = stream.read(max_output + 1)
             if len(data) > max_output:
-                raise TransportError("frame output exceeded its bounded limit")
+                raise FrameError("frame output exceeded its bounded limit")
             parsed = parse_frame(data, tag)
             if parsed is not None:
                 return parsed
             if time.monotonic() >= deadline:
-                raise TransportError(f"no complete receipt for {tag}; state unknown, not replaying")
-            time.sleep(.03)
+                raise FrameError(f"no complete receipt for {tag}; state unknown, not replaying")
+            time.sleep(min(.03, max(0, deadline - time.monotonic())))
 
     def checked(self, command: str):
         data, code = self.frame(command)
@@ -209,10 +226,12 @@ class Writer:
         # Reject corrupted wire bytes before decoding, including non-ASCII and
         # marker text. od's spaces and newlines are the only permitted padding.
         if not re.fullmatch(rb"[0-9a-f \t\r\n]*", data):
-            raise TransportError("invalid hex root result; not replaying")
+            raise WireNoise("invalid hex root result; not replaying")
         compact = re.sub(rb"[ \t\r\n]", b"", data)
-        if len(compact) > 2 * limit or len(compact) % 2:
-            raise TransportError("invalid or oversized hex root result; not replaying")
+        if len(compact) > 2 * limit:
+            raise TransportError("oversized hex root result; not replaying")
+        if len(compact) % 2:
+            raise WireNoise("invalid hex root result; not replaying")
         return bytes.fromhex(compact.decode("ascii"))
 
     @staticmethod
@@ -228,7 +247,8 @@ class Writer:
             raise TransportError("invalid root status")
         return trailer, status
 
-    def root_readback(self, receipt: bytes, trailer: bytes):
+    def _root_readback_once(self, receipt: bytes, trailer: bytes, deadline: float,
+                            expected_checksum=None):
         # Reopen one pinned inode for each pass, so a concurrent rename cannot
         # mix two published files. Cap even a concurrently growing file, and
         # hash before and after the transfer to detect truncation or mutation.
@@ -241,24 +261,52 @@ class Writer:
                    'else printf \'oversize\\n\'; exit 1; fi) 3< "$o"')
         # Hex doubles the bounded result; the extra allowance covers receipts,
         # checksums and the echoed command, rather than relaxing the raw limit.
-        data, code = self.frame(command, max_output=2 * MAX_RESULT_BYTES + 8192)
+        data, code = self.frame(command, max_output=2 * MAX_RESULT_BYTES + 8192,
+                                deadline=deadline)
         if code:
             raise TransportError("root result readback failed; dispatched once, not replaying")
         records = data.splitlines()
         checksum = re.compile(rb"([0-9a-f]{64})  -")
-        if len(records) != 3:
-            raise TransportError("missing or ambiguous root readback; not replaying")
-        before, after = checksum.fullmatch(records[0]), checksum.fullmatch(records[2])
-        if before is None or after is None or before.group(1) != after.group(1):
+        hashes = [match.group(1) for line in records
+                  if (match := checksum.fullmatch(line)) is not None]
+        # A detected remote mutation is fatal even if the same sample also has
+        # interleaved noise. Never hide it by retrying a malformed envelope.
+        if len(hashes) == 2 and hashes[0] != hashes[1]:
             raise TransportError("root result changed during readback; not replaying")
-        result = self.unhex(records[1], MAX_RESULT_BYTES)
+        observed = hashes[0] if len(hashes) == 2 else None
+        if observed is not None and expected_checksum not in (None, observed):
+            raise TransportError("root result changed between readbacks; not replaying")
+        if len(records) != 3:
+            raise WireNoise("missing or ambiguous root readback; not replaying", checksum=observed)
+        before, after = checksum.fullmatch(records[0]), checksum.fullmatch(records[2])
+        if before is None or after is None:
+            raise WireNoise("missing or ambiguous root checksum; not replaying")
+        try:
+            result = self.unhex(records[1], MAX_RESULT_BYTES)
+        except WireNoise as error:
+            error.checksum = before.group(1)
+            raise
         if hashlib.sha256(result).hexdigest().encode() != before.group(1):
-            raise TransportError("root result checksum mismatch; not replaying")
+            raise WireNoise("root result checksum mismatch; not replaying", checksum=before.group(1))
         final = self.root_trailer(result)
         if (not result.startswith(receipt + b"\n") or final is None or
                 final[0] != trailer):
             raise TransportError("root result receipt or trailer changed; not replaying")
         return result, final[1]
+
+    def root_readback(self, receipt: bytes, trailer: bytes, deadline: float):
+        # This repeats only immutable result reads, each with a fresh nonce.
+        # Upload and ln dispatch are deliberately outside the retry boundary.
+        expected_checksum = None
+        for attempt in range(3):
+            try:
+                return self._root_readback_once(receipt, trailer, deadline, expected_checksum)
+            except (FrameError, WireNoise) as error:
+                if isinstance(error, WireNoise) and error.checksum is not None:
+                    expected_checksum = error.checksum
+                if attempt == 2 or time.monotonic() >= deadline:
+                    raise TransportError("root readback noise exhausted its read-only "
+                                         "attempts/deadline; dispatched once, not replaying") from error
 
     def root_command(self, payload: bytes):
         receipt = token() + "_receipt"
@@ -281,15 +329,26 @@ class Writer:
                  "else printf 'pending\\n'; fi")
         deadline = time.monotonic() + self.timeout
         while True:
-            result, code = self.frame(probe)
-            if code == 0:
-                if result.strip() != b"pending":
-                    completed = self.root_trailer(self.unhex(result, 64))
+            try:
+                # A missing probe receipt must not consume a long root wait.
+                # The absolute operation deadline never resets on a retry.
+                result, code = self.frame(probe, max_output=4096,
+                                          deadline=min(deadline, time.monotonic() + 2))
+                if code == 0 and result.strip() != b"pending":
+                    suffix = self.unhex(result, 4096)
+                    if len(suffix) > 64:
+                        raise WireNoise("oversized root probe sample")
+                    completed = self.root_trailer(suffix)
                     if completed is not None:
-                        return self.root_readback(receipt.encode(), completed[0])
+                        break
+            except (FrameError, WireNoise):
+                # Do not filter arbitrary stdout into an apparently valid
+                # sample. Reject all of it and issue a new read-only query.
+                pass
             if time.monotonic() >= deadline:
                 raise TransportError("root result missing for this receipt; dispatched once, not replaying")
-            time.sleep(.2)
+            time.sleep(min(.2, max(0, deadline - time.monotonic())))
+        return self.root_readback(receipt.encode(), completed[0], deadline)
 
 
 def main(argv=None):

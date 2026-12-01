@@ -62,3 +62,27 @@ CPU当前min806/max1300MHz，GPU performance416MHz。旧#178 thermal尚未用上
 仅将 `scripts/diag/z1_snapshot_20261201.sh` 的SurfaceFlinger复杂awk过滤改为POSIX shell+grep，严格字段白名单/单metrics行/数字字符串；其余proc采集和CPUcap策略未动。19项实际shell测试通过（含长64位数、错误字段、隐私、复杂awk禁用与真实8秒timeout），新脚本SHA `0534a03a605f15175c6faac0dd5d00038dfd4ee5f9750b34149bf2c2f7c1fe1c`。尚未上传运行，旧data中的snapshot仍是旧版。
 
 新版小包：`out/z1_live_hotfix_20261201_171542`；副本 `bridge_backups/products/products_z1_live_hotfix_20261201_171542`。它包含修订工具、同一Settings差分与helper、当前状态及下一轮静音对照/恢复脚本。两份音效脚本仅本机准备，未发到板，锁屏音效值还未改变；也没有改变HAL、CPU策略或亮度。旧封存包不覆盖。
+
+
+## 18:26恢复后的新现场与/data紧急只读
+
+新capture `mainline_recon/z1_boot_mainline_20261201_182629.log`（7200秒），材料 `mainline_recon/live_validation_20261201_182629/`。用户重新开机后root读取仍为#178；原APK旧SHA、data中的候选新SHA都保持。新版有界root结果通道第一次实机完整回读成功，随后在启动日志插入probe/frame时仍有safe-abort，已进行只读重查窄修，27项PTY通过，未重复dispatch任何失败根命令。
+
+第一段正常Android于238.438s boot_completed。root保存lockscreen_sounds_enabled原值1并写0，明确读回LOCKSOUND_CONFIRMED_OFF；snapshot_v2首次板跑成功，无复杂awk崩溃。248.71s load1=7.87，CPU PSI avg10=62.76，IO PSI some avg10=38.54/full5.36，可用内存716988KiB，CPU thermal54200m°C、cooling0。HWC版本2026-11-23-r25-wake，10338次present/commit均成功，无错误；累计copy约51.6s、commit约97.9s。这是启动期开销线索，不是稳态帧率结论。
+
+345.75s重新挂载候选的guard脚本以rc1退出，尚未取得各guard的逐项结果，不能称挂载已恢复。367–370s日志出现连续触摸，375.004s最后RenderThread相关打印后回Preloader；随后有明确电源键长按转正常boot。因此这段不是根发出wm解锁的样本，且复位前未重读音效值，不能单独宣称“静音后仍必复位”。
+
+第二段正常boot_id为73866f33-1115-4b5d-a376-24b9ad8554a8；219s左右完成启动。root在220.88s执行带详细检查的重新挂载准备，但245.533s出现：
+
+```
+EXT4-fs (mmcblk0p6): pa ... logic 0, phys. 264928, len 32
+EXT4-fs error (device mmcblk0p6): ext4_mb_release_inode_pa:5464: group 8, free 7, pa_free 15
+Aborting journal on device mmcblk0p6-8.
+Remounting filesystem read-only
+```
+
+rootd随后报无法publish out.txt。375.25s直接console只读探测确认 `/data` 的mount options含 `rw,...,emergency_ro`，system仍ro。不能仅看rw字样当它可写；该紧急状态已阻止写入。此后停止向data上传脚本/发布root命令，不尝试强行remount rw，不在仍挂载的data运行修复性fsck。
+
+这证明文件系统进入错误降级，足以影响应用缓存/设置/正常写入；尚不能证明物理eMMC坏、MMC驱动就是原因或上游ext4特定bug。旧system原子copy ENOSPC与之是否相关也待查。
+
+下一步准备只读维护PID1与boot-only候选，保持当前已知内核，userdata/cache不挂载，system仅ro,noload，提供串口root shell。先检查，后续任何修复写入前保留备份；不自动格式化/清用户数据。需要下载线时须先完成候选审查与监听，再通知用户接线。

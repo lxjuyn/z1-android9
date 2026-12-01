@@ -320,7 +320,7 @@ class HexTransportTests(unittest.TestCase):
                 finally:
                     session.close()
 
-    def test_corrupt_hex_or_checksum_is_never_accepted(self):
+    def test_bad_hex_is_requeried_but_different_remote_checksums_are_fatal(self):
         for corruption in ("hex", "checksum", "non_ascii"):
             with self.subTest(corruption=corruption):
                 session = Session(root=True)
@@ -338,11 +338,16 @@ class HexTransportTests(unittest.TestCase):
                 session.capture_transform = mutate
                 try:
                     result = session.run(["--rootcmd", "echo ROOTw_RESULT_PADDING_PADDING"], wait=1)
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertIn(b"not replaying", result.stderr)
+                    if corruption == "checksum":
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(b"changed during readback", result.stderr)
+                        self.assertEqual(session.readbacks, 1)
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertIn(b"ROOTw_RESULT_PADDING_PADDING", result.stdout)
+                        self.assertEqual(session.readbacks, 2)
                     self.assertNotIn(b"UnicodeDecodeError", result.stderr)
                     self.assertTrue(changed)
-                    self.assertEqual(session.readbacks, 1)
                     self.assertEqual(session.dispatched, 1)
                 finally:
                     session.close()
@@ -427,7 +432,7 @@ class HexTransportTests(unittest.TestCase):
         finally:
             session.close()
 
-    def test_corrupt_probe_hex_fails_without_result_fetch(self):
+    def test_corrupt_probe_hex_is_rejected_then_queried_with_fresh_nonce(self):
         session = Session(root=True)
         changed = []
         def mutate(line):
@@ -439,11 +444,151 @@ class HexTransportTests(unittest.TestCase):
         session.capture_transform = mutate
         try:
             result = session.run(["--rootcmd", "echo ROOTw_OK"], wait=1)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn(b"invalid hex", result.stderr)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(b"ROOTw_OK", result.stdout)
             self.assertTrue(changed)
             self.assertEqual(session.dispatched, 1)
+            self.assertEqual(session.readbacks, 1)
+            probes = [line.split(b";", 1)[0] for line in session.wire
+                      if b'tail -c 64 "$o"' in line]
+            self.assertGreaterEqual(len(probes), 2)
+            self.assertEqual(len(set(probes)), len(probes))
+        finally:
+            session.close()
+
+    def test_kernel_noise_in_pending_probe_and_frame_status_is_requeried(self):
+        for location in ("pending", "probe", "frame_status"):
+            with self.subTest(location=location):
+                session = Session(root=True, root_delay=.35)
+                changed = []
+                def mutate(line):
+                    if session.probes and not session.readbacks and not changed:
+                        target = ((location == "pending" and line == b"pending\n") or
+                                  (location == "probe" and
+                                   re.fullmatch(rb"(?: [0-9a-f]{2}){1,16}\n", line)) or
+                                  (location == "frame_status" and b"_rc=0\n" in line))
+                        if target:
+                            changed.append(True)
+                            return line + b"[ 247.013] kernel: interrupted query\n"
+                    return line
+                session.capture_transform = mutate
+                try:
+                    result = session.run(["--rootcmd", "echo ROOTw_OK"], wait=1.5)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn(b"ROOTw_OK", result.stdout)
+                    self.assertNotIn(b"interrupted query", result.stdout)
+                    self.assertTrue(changed)
+                    self.assertEqual(session.dispatched, 1)
+                    self.assertEqual(session.readbacks, 1)
+                    self.assertGreaterEqual(session.probes, 2)
+                finally:
+                    session.close()
+
+    def test_persistent_probe_noise_expires_absolute_deadline_without_dispatch_replay(self):
+        session = Session(root=True)
+        def mutate(line):
+            if session.probes and not session.readbacks and (line == b"pending\n" or
+                    re.fullmatch(rb"(?: [0-9a-f]{2}){1,16}\n", line)):
+                return line + b"[ 221.001] kernel: repeated probe noise\n"
+            return line
+        session.capture_transform = mutate
+        try:
+            started = time.monotonic()
+            result = session.run(["--rootcmd", "echo ROOTw_OK"], wait=.55)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"dispatched once, not replaying", result.stderr)
+            self.assertLess(time.monotonic() - started, 2)
+            self.assertGreaterEqual(session.probes, 2)
             self.assertEqual(session.readbacks, 0)
+            self.assertEqual(session.dispatched, 1)
+        finally:
+            session.close()
+
+    def test_result_hex_and_frame_noise_retry_at_most_three_fresh_reads(self):
+        session = Session(root=True)
+        changed = []
+        def mutate(line):
+            if session.readbacks == 1 and b"_rc=0\n" in line:
+                changed.append("frame")
+                return line + line
+            if session.readbacks == 2 and re.fullmatch(rb"[0-9a-f]{100,}\n", line):
+                changed.append("hex")
+                return line[:20] + b"[ 247.9] kernel: hex interrupted\n" + line[20:]
+            return line
+        session.capture_transform = mutate
+        try:
+            result = session.run(["--rootcmd", "echo ROOTw_RESULT_PADDING_PADDING"], wait=2)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(b"ROOTw_RESULT_PADDING_PADDING", result.stdout)
+            self.assertEqual(changed, ["frame", "hex"])
+            self.assertEqual(session.readbacks, 3)
+            self.assertEqual(session.dispatched, 1)
+            reads = [line.split(b";", 1)[0] for line in session.wire if b'3< "$o"' in line]
+            self.assertEqual(len(set(reads)), 3)
+        finally:
+            session.close()
+
+    def test_persistent_result_noise_stops_after_three_reads(self):
+        session = Session(root=True)
+        def mutate(line):
+            if session.readbacks and re.fullmatch(rb"[0-9a-f]{100,}\n", line):
+                return line[:20] + b"[ 221.1] kernel: persistent noise\n" + line[20:]
+            return line
+        session.capture_transform = mutate
+        try:
+            result = session.run(["--rootcmd", "echo ROOTw_RESULT_PADDING_PADDING"], wait=3)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"read-only attempts/deadline", result.stderr)
+            self.assertEqual(session.readbacks, 3)
+            self.assertEqual(session.dispatched, 1)
+        finally:
+            session.close()
+
+    def test_root_mutation_with_extra_wire_noise_is_still_immediately_fatal(self):
+        session = Session(root=True)
+        session.root_transform = lambda data: (data.split(b"\n", 1)[0] + b"\n" +
+                                               b"x" * (512 * 1024) +
+                                               b"\n###RC=0 ###DONE\n")
+        changed = []
+        def mutate(line):
+            if (session.readbacks and not changed and
+                    re.fullmatch(rb"[0-9a-f]{64}  -\n", line)):
+                changed.append(True)
+                (session.stage / "out.txt").write_bytes(b"changed remotely\n")
+                return line + b"[ 247.9] kernel: noise accompanies remote mutation\n"
+            return line
+        session.capture_transform = mutate
+        try:
+            result = session.run(["--rootcmd", "echo ROOTw_OK"], wait=2)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"changed during readback", result.stderr)
+            self.assertTrue(changed)
+            self.assertEqual(session.readbacks, 1)
+            self.assertEqual(session.dispatched, 1)
+        finally:
+            session.close()
+
+    def test_valid_remote_checksum_cannot_change_between_noisy_readbacks(self):
+        session = Session(root=True)
+        changed = []
+        def mutate(line):
+            if session.readbacks == 1 and re.fullmatch(rb"[0-9a-f]{100,}\n", line):
+                changed.append(True)
+                return b"\xff" + line[1:]
+            return line
+        def replace_on_retry(current):
+            if current.readbacks == 2:
+                path = current.stage / "out.txt"
+                path.write_bytes(path.read_bytes().replace(b"ROOTw_RESULT", b"ALTERED_RESULT"))
+        session.capture_transform = mutate
+        session.before_readback = replace_on_retry
+        try:
+            result = session.run(["--rootcmd", "echo ROOTw_RESULT_PADDING_PADDING"], wait=2)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"changed between readbacks", result.stderr)
+            self.assertTrue(changed)
+            self.assertEqual(session.readbacks, 2)
+            self.assertEqual(session.dispatched, 1)
         finally:
             session.close()
 
