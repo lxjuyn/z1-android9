@@ -86,3 +86,20 @@ rootd随后报无法publish out.txt。375.25s直接console只读探测确认 `/d
 这证明文件系统进入错误降级，足以影响应用缓存/设置/正常写入；尚不能证明物理eMMC坏、MMC驱动就是原因或上游ext4特定bug。旧system原子copy ENOSPC与之是否相关也待查。
 
 下一步准备只读维护PID1与boot-only候选，保持当前已知内核，userdata/cache不挂载，system仅ro,noload，提供串口root shell。先检查，后续任何修复写入前保留备份；不自动格式化/清用户数据。需要下载线时须先完成候选审查与监听，再通知用户接线。
+
+## 19:42 断电后的只读维护准备（尚未刷写）
+
+用户明确给设备断电。CH340于18:46断连，19:41主机没有该by-id节点；capture仍等待重连，没有运行中的下载/刷写进程。声音页底层APK仍为旧版，临时bind已撤销；lockscreen_sounds_enabled此前保存1并写0，但后续重启未再次核实其持久值。
+
+独立ext4审查记录于 `mainline_recon/live_validation_20261201_182629/ext4-pa-audit.md`：本轮启动17.36s已经完整fsck返回0，245.533s才发生PA计数错误。`free=7 / pa_free=15`是位图缓存与内存计数不符，不足以断言eMMC物理损坏或MMC驱动导致；相关本地allocator/bitmap/ARM bitops与官方v7.0-rc7核对一致。先保全故障p6原件，再对副本分析，不能用一次普通只读挂载代替证据保全（它仍可能回放journal）。
+
+维护PID1源码在 `scripts/fs_recovery/`，host与ASAN/UBSAN各27组故障注入通过，静态ARM和无害QEMU入口通过；七个Android sh/linker/库从当前system原始镜像逐件提取与QEMU guest核对相同。另有实际Android mksh交互PTY测试，仅验证离线执行/session环境。独立代码审查 `maintenance-review.md` 已通过；这些均不是板测。
+
+维护boot在 `out/z1_fs_maintenance_20261201/package/`，已归档至 `bridge_backups/products/products_fs_maintenance_boot_20261201_194142/`：
+
+- boot：6234112 B，SHA256 `4d9f80fda13826b1e48124e2dd03ed0966ca09aed733e6e6e470f6b1fe077427`，距6MiB上限57344 B。
+- 原#178 zImage保持 `a349c3dde4685ec58d17f96982cbe7c96e0af08db2b5fec472b6ccbad0c3e952`；不合入MMC、电池或充电器工作区改动。
+- cpio仅替换 `sbin/z1_charge_ui` 为390300 B静态维护PID1，SHA256 `b81f7e7545d8ba50fa097c3c4e264174660556d153a93b1df31bd6ab05a32d73`；DT仅改initrd-end为 `0x842cc811`，保留原eMMC 1-bit/25MHz等属性。builder双构建逐字节一致，最终包独立审查另列。
+- rollback.boot.img等于原#178 boot SHA `eee33a8babca3b24035cd42fe07c3d0a0be370d97370fd4c4415e43e7af2d268`，仅是回退件，不称稳定版。
+
+自动启动路径不执行Android或fsck，不挂载p5/p6。p4须先验证179:4并设置/回读BLKROSET，再以ro,noload挂载，防止ext4孤儿清理写入；任何错误HOLD。串口root shell具有主动写盘能力，不应宣传成无法写盘的沙箱。现阶段只准备只读命令。尚未采集故障p6镜像、未修复文件系统、未刷维护boot，也未刷system。
