@@ -1,5 +1,7 @@
 # Z1 暂停交接（2026-12-01）
 
+> **2026-12-02最新接手入口：** [Gemini核查与交接](Z1_GEMINI_REVIEW_HANDOFF_20261202.md)。后续已刷#181及声音页system，MMC/电池/充电草稿已有提交；本篇的#178/未提交/暂停描述均是旧快照，支线方向仍可参考。
+
 > **恢复状态更新：** 用户于2026-12-01下午恢复串口实机验证。本文暂停状态属于此前快照；最新设备变化与临时Settings挂载见 [实机验证记录](Z1_LIVE_VALIDATION_20261201.md)。旧封存安装器有Android mksh的hash别名冲突，执行前使用仓库修订版并按现场状态选择prepare/撤回。
 
 > **路径约定与阅读顺序：** `fork_linux/`、`out/`、`mainline_recon/`、`bridge_backups/` 均相对工作区根 `/home/lxj/claude/6572`；裸写的 `docs/`、适配 `scripts/`、`tests/`、`wifi/` 均相对 `z1a9_gpt/`。先看本篇的“本轮保存状态”，再看所接支线；不要一次读完所有旧日志。配套机器索引为 `docs/manifests/Z1_STOP_HANDOFF_STATE_20261201.json`，仅描述暂停状态，不是部署授权或自动执行清单。

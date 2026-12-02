@@ -1,0 +1,70 @@
+{
+  "recorded_at": "2026-12-02T20:55:12.393732+08:00",
+  "scope": "Gemini reconstruction and handoff; no device access in this review",
+  "status": "BOOT_AND_SYSTEM_WRITTEN_BOOT_COMPLETION_UNPROVEN",
+  "last_boot_evidence": "#181",
+  "stable_boot_verified": false,
+  "early_power_mitigation_implemented": false,
+  "settings_apk_in_flashed_system": "a738dd209e3acbf929d8c4c34c2080c83afac3cc93849baf812b8641dbaf7af3",
+  "settings_ui_acceptance": false,
+  "reset_root_cause_confirmed": false,
+  "p6_dec1_state_changed_by_subsequent_recovery": true,
+  "capture_live_at_review": false,
+  "flash_live_at_review": false,
+  "uart_adapter_present_at_review": true,
+  "device_power_state": "not_read_this_review",
+  "last_capture_end": "2026-12-02T19:03:31+08:00",
+  "source_heads_before_handoff": {
+    "fork_linux": "d9567e659f4dd471c0e5c4c0e46ac65bbb487caf",
+    "z1a9_gpt": "67b2de686ad7d8b6e8e39516f9b6f69f03437279"
+  },
+  "files": [
+    {
+      "path": "out/z1_next_candidates_20261202/B_hwc_fast_power_mitigation_chargerfix/boot.img",
+      "bytes": 6213632,
+      "sha256": "7d9276a81b4c399cc4803c0b2d15a35facd133807cde9627ecdb6cc9718bff87"
+    },
+    {
+      "path": "out/z1_next_candidates_20261202/system_soundfix.img",
+      "bytes": 943718400,
+      "sha256": "64f7912217a619476d539e4e76f8a92a24db616670f00330632c08c527b6fee1"
+    },
+    {
+      "path": "out/z1_fs_maintenance_20261201/package/boot.img",
+      "bytes": 6234112,
+      "sha256": "4d9f80fda13826b1e48124e2dd03ed0966ca09aed733e6e6e470f6b1fe077427"
+    },
+    {
+      "path": "z1a9_gpt/scripts/z1hwc2/out/hwcomposer.z1.so",
+      "bytes": 162048,
+      "sha256": "ce2bbadb0e2616c608e4e4194f1438a274b343210cd8c7e384c6068d149e59a7"
+    },
+    {
+      "path": "tools/flash_result_parser.sh",
+      "bytes": 2888,
+      "sha256": "e2dd9c13f4eddd41cc9fdfe8891bc29826cc41964a31c2c11a8cd5ceb28ef4bf"
+    },
+    {
+      "path": "z1a9_gpt/scripts/flash_result_parser.sh",
+      "bytes": 2387,
+      "sha256": "520364f58af108f8684dbef30ab29e0dda46919064eb6f8041e79e172d19a9ff"
+    }
+  ],
+  "local_rechecks": {
+    "mmc_cases": 28,
+    "charger_fault_groups": 21,
+    "charger_latch_groups": 9,
+    "hwc_fence_cases": 59,
+    "flash_wrapper_pass": 25,
+    "flash_wrapper_skip": 1,
+    "system_readonly_fsck_rc": 0
+  },
+  "not_rechecked": "No full regression, fresh target compilation or hardware test in this review",
+  "independent_reports": [
+    "docs/audits/20261202/flash-live-review.md",
+    "docs/audits/20261202/power-review.md",
+    "docs/audits/20261202/stage-hwc-review.md"
+  ],
+  "p6_fault_image_preservation_verified": false,
+  "maintenance_boot_flash_verified": false
+}
