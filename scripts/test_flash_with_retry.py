@@ -16,6 +16,9 @@ SUCCESS = f"Wrote {IMAGE} to sector 137728 with sector count 1843200."
 ERASE = "Formatted sector 137728 with sector count 1843200."
 PARTIAL = "Done |----| 0.1% Write: (0x100000/0x38400000)\rProgress: 86.8% Write:\nUSBError(5)\nData ack failed for sdmmc_write_data"
 NO_DEVICE = "No device found. Please reconnect."
+RETRY = "Preloader - Status: Handshake failed, retrying..."
+LIB_RETRY = "Preloader - [LIB]: Status: Handshake failed, retrying..."
+DETECTED = "Port - Device detected :)"
 # Observed 2026-11-30 23:22 timeout tail (rc=124), replayed as a clean
 # hint-only transcript; the wrapper did not retain its complete backend output.
 WAIT_WITHOUT_POWER_OFF = """For preloader mode, don't press any hw button and connect usb.
@@ -65,6 +68,7 @@ class ParserTests(unittest.TestCase):
 
     def test_preloader_wait_hint_requires_no_other_output(self):
         hint = """fuse library not installed
+Preloader - Status: Waiting for PreLoader VCOM, please reconnect mobile/iot device to brom mode
 Port - Hint:
 
 Power off the phone before connecting.
@@ -72,10 +76,16 @@ For brom mode, press and hold vol up, vol dwn, or all hw buttons and connect usb
 For preloader mode, don't press any hw button and connect usb.
 If it is already connected and on, hold power for 10 seconds to reset.
 
-........"""
+........
+Preloader - Status: Handshake failed, retrying..."""
         self.assertFalse(self.predicate("mtk_output_connected", hint))
+        self.assertTrue(self.predicate("mtk_output_connected", hint + "\nPort - Handshake failed after retries"))
         self.assertTrue(self.predicate("mtk_output_connected", hint + "\nHandshake successful."))
         self.assertTrue(self.predicate("mtk_output_connected", hint + "\n" + ERASE))
+        self.assertTrue(self.predicate("mtk_erase_succeeded", hint + "\n" + DETECTED + "\n" + ERASE, "0"))
+        self.assertTrue(self.predicate("mtk_write_succeeded", hint + "\n" + DETECTED + "\n" + SUCCESS, "0", IMAGE))
+        self.assertFalse(self.predicate("mtk_erase_succeeded", hint + "\nPort - Handshake failed after retries\n" + ERASE, "0"))
+        self.assertFalse(self.predicate("mtk_write_succeeded", hint + "\nPort - Handshake failed after retries\n" + SUCCESS, "0", IMAGE))
 
     def test_observed_timeout_hint_without_power_off_line(self):
         for hint in (WAIT_WITHOUT_POWER_OFF,
@@ -83,6 +93,56 @@ If it is already connected and on, hold power for 10 seconds to reset.
                      '\033[32m' + WAIT_WITHOUT_POWER_OFF.replace('\n', '\r\n') + '\033[0m'):
             with self.subTest(hint=hint):
                 self.assertFalse(self.predicate('mtk_output_connected', hint))
+
+    def test_idle_retry_requires_new_detection_before_transfer(self):
+        for retry in (RETRY, LIB_RETRY):
+            for prefix in ('', DETECTED + '\n'):
+                with self.subTest(retry=retry, prefix=prefix):
+                    pending = prefix + retry + '\n'
+                    self.assertTrue(self.predicate('mtk_output_failed', pending))
+                    self.assertFalse(self.predicate('mtk_write_succeeded', pending + SUCCESS, '0', IMAGE))
+                    self.assertFalse(self.predicate('mtk_erase_succeeded', pending + ERASE, '0'))
+                    recovered = pending + '......' + DETECTED + '\n'
+                    self.assertFalse(self.predicate('mtk_output_failed', recovered))
+                    self.assertTrue(self.predicate('mtk_write_succeeded', recovered + SUCCESS, '0', IMAGE))
+                    self.assertTrue(self.predicate('mtk_erase_succeeded', recovered + ERASE, '0'))
+
+    def test_retry_after_da_or_io_cannot_be_hidden_by_later_detection(self):
+        for started in ('Main - Handling da commands ...',
+                        'DALegacy - Uploading da...',
+                        'DaHandler - Writing offset 0x1000',
+                        'DaHandler - Dumping partition "bootimg"',
+                        'Progress: 16.7% Write: (0x100000/0x600000)',
+                        'Progress: 16.7% Read: (0x100000/0x600000)',
+                        ERASE, SUCCESS):
+            for retry in (RETRY, LIB_RETRY):
+                with self.subTest(started=started, retry=retry):
+                    out = started + '\n' + retry + '\n' + DETECTED + '\n'
+                    self.assertTrue(self.predicate('mtk_output_failed', out))
+                    self.assertFalse(self.predicate('mtk_write_succeeded', out + SUCCESS, '0', IMAGE))
+                    self.assertFalse(self.predicate('mtk_erase_succeeded', out + ERASE, '0'))
+
+    def test_real_formatter_retry_pair_only_whitelisted_when_complete(self):
+        # gui_utils.ColorFormatter prints the logger name before an ERROR and
+        # adds [LIB]: around the colored text; it does not require a tty.
+        hint = WAIT_WITHOUT_POWER_OFF + '\nPreloader\n' + LIB_RETRY
+        self.assertFalse(self.predicate('mtk_output_connected', hint))
+        self.assertFalse(self.predicate('mtk_output_connected', '\033[31m' + hint + '\033[0m'))
+        for extra in ('\nPreloader', '\nPreloader\nunknown',
+                      '\nPreloader\n' + RETRY[:-1],
+                      '\nPreloader\n' + LIB_RETRY + '\nunknown'):
+            with self.subTest(extra=extra):
+                self.assertTrue(self.predicate('mtk_output_connected', WAIT_WITHOUT_POWER_OFF + extra))
+        self.assertTrue(self.predicate('mtk_output_connected', hint + '\n' + DETECTED))
+
+    def test_real_handshake_failure_is_not_recoverable_idle_retry(self):
+        for error in ('Port - Handshake failed after retries',
+                      'Preloader - [LIB]: Sync error. Please power off the device and retry.',
+                      RETRY[:-1], LIB_RETRY + ' extra'):
+            with self.subTest(error=error):
+                out = error + '\n' + DETECTED + '\n'
+                self.assertTrue(self.predicate('mtk_output_failed', out))
+                self.assertFalse(self.predicate('mtk_write_succeeded', out + SUCCESS, '0', IMAGE))
 
     def test_wait_hint_does_not_hide_unknown_truncated_or_transfer_output(self):
         for extra in ('Unexpected output', 'For preloader mode, don',
@@ -219,6 +279,67 @@ sys.exit(step.get('rc', 0))
         rc, out = self.run_mock([
             erase(out=WAIT_WITHOUT_POWER_OFF) | {'rc': 124},
             write(out=WAIT_WITHOUT_POWER_OFF) | {'rc': 124},
+        ])
+        self.assertEqual(rc, 2)
+        self.assertIn('擦除未与设备建立连接', out)
+        self.assertNotIn('=== 回滚:', out)
+
+    def test_preloader_idle_wait_timeout_does_not_start_rollback(self):
+        idle_wait = (
+            "fuse library not installed\n"
+            "Preloader - Status: Waiting for PreLoader VCOM, please reconnect mobile/iot device to brom mode\n"
+            "Port - Hint:\n\n"
+            + WAIT_WITHOUT_POWER_OFF
+            + "\nPreloader - Status: Handshake failed, retrying..."
+        )
+        rc, out = self.run_mock([
+            erase(out=idle_wait) | {'rc': 124},
+            write(out=idle_wait) | {'rc': 124},
+        ])
+        self.assertEqual(rc, 2)
+        self.assertIn('擦除未与设备建立连接', out)
+        self.assertNotIn('=== 回滚:', out)
+
+    def test_delayed_connect_after_idle_handshake_retry_succeeds(self):
+        idle_prefix = (
+            "fuse library not installed\n"
+            "Preloader - Status: Waiting for PreLoader VCOM, please reconnect mobile/iot device to brom mode\n"
+            "Port - Hint:\n\n"
+            + WAIT_WITHOUT_POWER_OFF
+            + "\nPreloader - Status: Handshake failed, retrying...\n"
+            + DETECTED + "\n"
+            "Main - Handling da commands ...\n"
+        )
+        rc, out = self.run_mock([
+            erase(out=idle_prefix + ERASE),
+            write(out=idle_prefix + terminal("target")),
+        ])
+        self.assertEqual(rc, 0)
+        self.assertIn('擦除完成:', out)
+        self.assertNotIn('=== 回滚:', out)
+
+    def test_unresolved_retry_rejects_write_completion_and_rolls_back(self):
+        rc, out = self.run_mock([
+            erase(),
+            write(out=RETRY + '\n' + terminal('target')),
+            write('rollback'),
+        ])
+        self.assertEqual(rc, 2)
+        self.assertIn('=== 回滚:', out)
+
+    def test_post_da_retry_rejects_erase_completion_and_rolls_back(self):
+        rc, out = self.run_mock([
+            erase(out='Main - Handling da commands ...\n' + RETRY + '\n' + DETECTED + '\n' + ERASE),
+            write('rollback'),
+        ])
+        self.assertEqual(rc, 2)
+        self.assertIn('=== 回滚:', out)
+
+    def test_real_formatter_idle_timeout_does_not_start_rollback(self):
+        hint = WAIT_WITHOUT_POWER_OFF + '\nPreloader\n' + LIB_RETRY
+        rc, out = self.run_mock([
+            erase(out=hint) | {'rc': 124},
+            write(out=hint) | {'rc': 124},
         ])
         self.assertEqual(rc, 2)
         self.assertIn('擦除未与设备建立连接', out)
