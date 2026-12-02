@@ -106,8 +106,19 @@ trip() {
 }
 
 lima_errs() {
-    command -v dmesg >/dev/null 2>&1 || { echo 0; return; }
-    dmesg 2>/dev/null | grep -c "gp error irq" 2>/dev/null || echo 0
+    command -v dmesg >/dev/null 2>&1 || { printf '0\n'; return; }
+    # Do not treat a partial/failed dmesg read as a valid error count.
+    lima_log=$(dmesg 2>/dev/null) || { printf '0\n'; return; }
+    # grep -c prints 0 AND exits 1 for no matches. Capture its output before
+    # falling back, otherwise the caller receives two lines and arithmetic dies.
+    if lima_count=$(printf '%s\n' "$lima_log" | grep -c "gp error irq" 2>/dev/null); then
+        case "$lima_count" in
+            ''|*[!0-9]*|0[0-9]*) lima_count=0 ;;
+        esac
+    else
+        lima_count=0
+    fi
+    printf '%s\n' "$lima_count"
 }
 
 # ---------------------------------------------------------------- event mode
