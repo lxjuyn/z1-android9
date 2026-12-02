@@ -1,0 +1,42 @@
+{
+  "recorded_at": "2026-12-02T21:21:50.406235+08:00",
+  "status": "OFFLINE_FIXES_READY_BOARD_VALIDATION_PENDING",
+  "source_commit": "4241543",
+  "cpu_candidate": {
+    "directory": "out/z1_cpu_earlycap_20261202_211703",
+    "boot_sha256": "575629b59614b9497bbb5ef6dd53208c8abfbb8e35c00d007b60872074b9b10f",
+    "bytes": 6215680,
+    "flashed": false,
+    "host_tests": 55,
+    "independent_source_review": true,
+    "independent_binary_review": true,
+    "base_kernel": "#181 unchanged",
+    "window": "stage-owned prepare_fs and subsequent post-fs/radio/bootanim; not kernel or mount_all/fs_mgr"
+  },
+  "withdrawn_candidate": "out/z1_cpu_earlycap_20261202_211115",
+  "gpu_watch_hotfix": "out/gpu_watch_hotfix_20261202_210701",
+  "gpu_watch_deployed": false,
+  "flash_parser_tests": {
+    "total": 33,
+    "passed": 32,
+    "skipped": 1,
+    "real_flash_used": false
+  },
+  "serial": {
+    "capture": "mainline_recon/z1_boot_mainline_20261202_205852.log",
+    "pid": 74290,
+    "process_observed_alive": true,
+    "board_reply_verified": false
+  },
+  "mtk": {
+    "command": "printgpt",
+    "uid": 0,
+    "pid": 91499,
+    "exec_session": 76140,
+    "log": "mainline_recon/live_iteration_20261202/mtk-printgpt-readonly.log",
+    "waiting_for_device": true,
+    "flash_write_commands_run": false
+  },
+  "all_bugs_fixed": false,
+  "stable_boot_verified": false
+}
