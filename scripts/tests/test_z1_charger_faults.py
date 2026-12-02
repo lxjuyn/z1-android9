@@ -1022,10 +1022,10 @@ static void test_existing_charge_heartbeat_faults(void)
 	struct z1_charger chg;
 	int i;
 
-	/* Three status reads and four feed operations: every failure stops
-	 * immediately, instead of waiting for a later poll to attempt stop.
+	/* Three status reads, one heartbeat CON6 check, and four feed operations:
+	 * every failure stops immediately, instead of waiting for a later poll.
 	 */
-	for (i = 0; i < 7; i++) {
+	for (i = 0; i < 8; i++) {
 		reset_charger(&chg);
 		chg.charging = true;
 		chg.bat_psy = &battery;
@@ -1037,6 +1037,30 @@ static void test_existing_charge_heartbeat_faults(void)
 		check_operation(i + 1, OP_UPDATE, MT6323_CHR_CON0);
 		CHECK(!(map.regs[MT6323_CHR_CON13] & Z1_CHR_CON13_CHRWDT_EN));
 	}
+	/* Sustained high-ESR handoff CON6[6] at 3.88V..4.34V must not disable or latch OV. */
+	{
+		struct iio_channel adc;
+
+		reset_charger(&chg);
+		chg.charging = true;
+		chg.bat_psy = &battery;
+		chg.chan_batsns = &adc;
+		map.regs[MT6323_CHR_CON0] = BIT(5) | BIT(3) | BIT(4);
+		map.regs[MT6323_CHR_CON6] = Z1_CHR_CON6_VBAT_OV_DET;
+		adc_mv = 4344;
+		z1_charger_apply(&chg, true);
+		CHECK(chg.charging);
+		CHECK(!(chg.fault_latched & Z1_FAULT_BATTERY_OV));
+
+		/* Real runaway BATSNS >= 4450 mV with CON6[6] stops active charging. */
+		adc_mv = 4500;
+		z1_charger_apply(&chg, true);
+		CHECK(!chg.charging);
+		CHECK(!chg.disable_pending);
+		adc_mv = 3461;
+	}
+
+	/* Hardware-cleared CHR_EN stops cleanly for this cycle without unplug-lockout. */
 	reset_charger(&chg);
 	chg.charging = true;
 	chg.bat_psy = &battery;
@@ -1044,8 +1068,8 @@ static void test_existing_charge_heartbeat_faults(void)
 	z1_charger_apply(&chg, true);
 	CHECK(!chg.charging);
 	CHECK(!chg.disable_pending);
-	CHECK(chg.fault_latched & Z1_FAULT_HW_STOP);
-	puts("PASS heartbeat-readback-feed-errors-stop-and-latch-HW-cutoff");
+	CHECK(!(chg.fault_latched & Z1_FAULT_HW_STOP));
+	puts("PASS heartbeat-readback-feed-errors-stop-and-recover-safely");
 }
 #else
 static void test_existing_charge_heartbeat_faults(void)
