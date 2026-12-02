@@ -276,10 +276,70 @@ prepare_fs() (   # <mountpoint> <blockdev>
     esac
 )
 
+# Only the CPU ceiling differs from the #181 runtime policy.  Apply it before
+# this script's storage repair and post-fs radio startup, without changing the
+# current floor or governor. init mount_all (including fs_mgr's fsck) ran first.
+# No waiting, /data state, GPU/PM, voltage or charger writes belong here.
+CPU_CAP_KHZ=1001000
+early_cpu_cap() {
+    CPUF=/sys/devices/system/cpu/cpu0/cpufreq
+    if [ ! -d "$CPUF" ]; then
+        set_prop z1stage.cpu_early unavailable
+        log "cpu-early: unavailable (no cpufreq node); startup is not protected by this cap"
+        return 1
+    fi
+    if ! grep -qw "$CPU_CAP_KHZ" "$CPUF/scaling_available_frequencies" 2>/dev/null; then
+        set_prop z1stage.cpu_early unsupported
+        log "cpu-early: unsupported cap=$CPU_CAP_KHZ; no policy write"
+        return 1
+    fi
+    _ec_min=$(cat "$CPUF/scaling_min_freq" 2>/dev/null) &&
+    _ec_max=$(cat "$CPUF/scaling_max_freq" 2>/dev/null) &&
+    _ec_gov=$(cat "$CPUF/scaling_governor" 2>/dev/null) || {
+        set_prop z1stage.cpu_early failed
+        log "cpu-early: failed to read the original policy; no policy write"
+        return 1
+    }
+    _ec_valid=1
+    case $_ec_min in ''|*[!0-9]*) _ec_valid=0 ;; esac
+    case $_ec_max in ''|*[!0-9]*) _ec_valid=0 ;; esac
+    case $_ec_gov in ''|*[!a-zA-Z0-9_-]*) _ec_valid=0 ;; esac
+    if [ "$_ec_valid" != 1 ] || [ "${#_ec_min}" -gt 9 ] ||
+       [ "${#_ec_max}" -gt 9 ] || [ "$_ec_min" -le 0 ] ||
+       [ "$_ec_min" -gt "$_ec_max" ] || [ "$_ec_min" -gt "$CPU_CAP_KHZ" ]; then
+        set_prop z1stage.cpu_early unsupported
+        log "cpu-early: unsupported original policy; no policy write"
+        return 1
+    fi
+    _ec_target=$_ec_max
+    if [ "$_ec_max" -gt "$CPU_CAP_KHZ" ]; then
+        _ec_target=$CPU_CAP_KHZ
+        if ! { printf '%s\n' "$_ec_target" > "$CPUF/scaling_max_freq"; } 2>/dev/null; then
+            set_prop z1stage.cpu_early failed
+            log "cpu-early: failed cap write; protection not confirmed"
+            return 1
+        fi
+    fi
+    if ! _ec_after_max=$(cat "$CPUF/scaling_max_freq" 2>/dev/null) ||
+       ! _ec_after_min=$(cat "$CPUF/scaling_min_freq" 2>/dev/null) ||
+       ! _ec_after_gov=$(cat "$CPUF/scaling_governor" 2>/dev/null) ||
+       [ "$_ec_after_max" != "$_ec_target" ] ||
+       [ "$_ec_after_min" != "$_ec_min" ] ||
+       [ "$_ec_after_gov" != "$_ec_gov" ]; then
+        set_prop z1stage.cpu_early failed
+        log "cpu-early: failed policy readback or concurrent policy change; protection not confirmed"
+        return 1
+    fi
+    set_prop z1stage.cpu_early ready
+    log "cpu-early: ready max=$_ec_target original_max=$_ec_max min=$_ec_min governor=$_ec_gov (floor/governor unchanged)"
+    return 0
+}
+
 # --storage-only belongs immediately after mount_all in on fs.  The later
 # post-fs-data invocation uses --skip-storage so fsck never races Android writers.
 case "${1:-}" in
     ''|--storage-only)
+        early_cpu_cap || :
         set_checked_prop sys.z1.storage_ready 0 || exit 1
         set_prop z1stage.status checking-filesystems
         set_prop z1stage.fsck checking
@@ -672,8 +732,8 @@ log "smooth: diagnostic relays stopped"
 
 
 # --- 2c. CPU / GPU frequency policy ----------------------------------------
-# Apply only the validated OPP set.  These are the current supported settings,
-# not a claim about the silicon's physical upper limit.
+# Keep the same CPU ceiling applied before fsck; retain the existing 806 MHz
+# floor, schedutil and rate-limit policy. Never raise an already lower ceiling.
 CPUF=/sys/devices/system/cpu/cpu0/cpufreq
 OC_LEVEL="$STAGE/oc_level"
 OC_PENDING="$STAGE/.oc_pending"
@@ -687,14 +747,22 @@ fi
 $RM -f "$OC_PENDING" 2>/dev/null || log "cpufreq: cannot remove stale overclock marker"
 if [ -d "$CPUF" ]; then
     if grep -qw 806000 "$CPUF/scaling_available_frequencies" 2>/dev/null &&
-       grep -qw 1300000 "$CPUF/scaling_available_frequencies" 2>/dev/null &&
+       grep -qw "$CPU_CAP_KHZ" "$CPUF/scaling_available_frequencies" 2>/dev/null &&
        grep -qw schedutil "$CPUF/scaling_available_governors" 2>/dev/null; then
-        if printf '1300000\n' > "$CPUF/scaling_max_freq" 2>/dev/null &&
+        _cpu_max=$(cat "$CPUF/scaling_max_freq" 2>/dev/null) || _cpu_max=0
+        case $_cpu_max in ''|*[!0-9]*) _cpu_max=0 ;; esac
+        [ "${#_cpu_max}" -le 9 ] || _cpu_max=0
+        [ "$_cpu_max" -le "$CPU_CAP_KHZ" ] || _cpu_max=$CPU_CAP_KHZ
+        if [ "$_cpu_max" -ge 806000 ] &&
+           printf '%s\n' "$_cpu_max" > "$CPUF/scaling_max_freq" 2>/dev/null &&
            printf '806000\n' > "$CPUF/scaling_min_freq" 2>/dev/null &&
            printf 'schedutil\n' > "$CPUF/scaling_governor" 2>/dev/null &&
-           [ "$(cat "$CPUF/scaling_max_freq" 2>/dev/null)" = 1300000 ] &&
-           [ "$(cat "$CPUF/scaling_min_freq" 2>/dev/null)" = 806000 ] &&
-           [ "$(cat "$CPUF/scaling_governor" 2>/dev/null)" = schedutil ]; then
+           _cpu_actual_max=$(cat "$CPUF/scaling_max_freq" 2>/dev/null) &&
+           _cpu_actual_min=$(cat "$CPUF/scaling_min_freq" 2>/dev/null) &&
+           _cpu_actual_gov=$(cat "$CPUF/scaling_governor" 2>/dev/null) &&
+           [ "$_cpu_actual_max" = "$_cpu_max" ] &&
+           [ "$_cpu_actual_min" = 806000 ] &&
+           [ "$_cpu_actual_gov" = schedutil ]; then
             set_prop z1stage.cpufreq ready
             for _rl in /sys/devices/system/cpu/cpufreq/policy0/schedutil/rate_limit_us \
                        /sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us; do
@@ -714,7 +782,7 @@ if [ -d "$CPUF" ]; then
         fi
     else
         set_prop z1stage.cpufreq unsupported
-        log "cpufreq: current driver does not advertise 806000/1300000/schedutil; unchanged"
+        log "cpufreq: current driver does not advertise 806000/$CPU_CAP_KHZ/schedutil; unchanged"
     fi
     log "cpufreq: driver=$(cat "$CPUF/scaling_driver" 2>/dev/null) ceiling=$(cat "$CPUF/scaling_max_freq" 2>/dev/null) floor=$(cat "$CPUF/scaling_min_freq" 2>/dev/null) gov=$(cat "$CPUF/scaling_governor" 2>/dev/null) cur=$(cat "$CPUF/scaling_cur_freq" 2>/dev/null) avail=$(cat "$CPUF/scaling_available_frequencies" 2>/dev/null)"
 else

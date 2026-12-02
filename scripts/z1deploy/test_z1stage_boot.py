@@ -5,10 +5,13 @@ import os
 from pathlib import Path
 import subprocess
 import struct
+import shlex
+import shutil
 import tempfile
 import unittest
 
-SOURCE = Path(__file__).with_name('z1stage_boot.sh').read_text()
+SOURCE_PATH = Path(os.environ.get('Z1_STAGE_TEST_SOURCE', Path(__file__).with_name('z1stage_boot.sh')))
+SOURCE = SOURCE_PATH.read_text()
 FS_FUNCS = SOURCE[SOURCE.index('mount_record()'):SOURCE.index('# --storage-only belongs')]
 INSTALL_FUNCS = SOURCE[SOURCE.index('SYSTEM_WRITE_FAILED=0'):SOURCE.index('# Best-effort RO restoration')]
 MOCK = r'''#!/usr/bin/env python3
@@ -181,13 +184,14 @@ sb_state() { printf '%s\n' "$SB"; }
                 '/system/vendor/lib/libaudio.primary.default.so'):
             self.assertIn('INSTALL z1_audio.primary.mt6572.so '+destination,t)
 
-    def full_storage_run(self, bad_cache=False, mode='--storage-only', data_opts='rw'):
+    def full_storage_run(self, bad_cache=False, mode='--storage-only', data_opts='rw', cpu=None):
         data=self.p/'data-dev';cache=self.p/'cache-dev'
         for dev in (data,cache):
             body=bytearray(1084);struct.pack_into('<HH',body,1080,61267,1);dev.write_bytes(body)
         if bad_cache:cache.write_bytes(b'')
         self.mounts.write_text(f'{data} /data ext4 {data_opts} 0 0\n{cache} /cache ext4 rw 0 0\n/dev/system /system ext4 ro 0 0\n')
         script=SOURCE.replace('PROC_MOUNTS=/proc/mounts',f'PROC_MOUNTS={self.mounts}')
+        script=script.replace('/sys/devices/system/cpu/cpu0/cpufreq',str(cpu or self.p/'absent-cpu'))
         script=script.replace('STAGE=/data/local/tmp/z1stage',f'STAGE={self.p}/stage')
         script=script.replace('/dev/block/mmcblk0p6',str(data)).replace('/dev/block/mmcblk0p5',str(cache))
         script=script.replace('/dev/kmsg',str(self.trace))
@@ -200,6 +204,20 @@ sb_state() { printf '%s\n' "$SB"; }
         rc,t=self.full_storage_run();self.assertEqual(rc,0);self.assertFalse((self.p/'stage').exists())
         self.assertIn('setprop sys.z1.storage_ready 0',t);self.assertIn('setprop sys.z1.storage_ready 1',t)
         self.assertNotIn('cp ',t);self.assertNotIn('mkdir ',t)
+    def test_cpu_cap_precedes_storage_gate_and_keeps_other_cpu_state(self):
+        _,cpu,_,_=self.frequency_setup()
+        self.env['DMESG_TEXT']='EXT4-fs (data-dev): recovery complete'
+        rc,t=self.full_storage_run(cpu=cpu)
+        self.assertEqual(rc,0)
+        self.assertEqual((cpu/'scaling_max_freq').read_text(),'1001000\n')
+        self.assertEqual((cpu/'scaling_min_freq').read_text(),'598000\n')
+        self.assertEqual((cpu/'scaling_governor').read_text(),'ondemand\n')
+        self.assertLess(t.index('cpu-early: ready'),t.index('setprop sys.z1.storage_ready 0'))
+        self.assertLess(t.index('cpu-early: ready'),t.index('e2fsck '))
+    def test_cpu_cap_missing_node_is_explicit_and_storage_still_runs(self):
+        rc,t=self.full_storage_run()
+        self.assertEqual(rc,0);self.assertIn('setprop z1stage.cpu_early unavailable',t)
+        self.assertNotIn('cpu-early: ready',t)
     def test_failed_cache_cannot_release_gate(self):
         rc,t=self.full_storage_run(bad_cache=True);self.assertNotEqual(rc,0)
         self.assertNotIn('setprop sys.z1.storage_ready 1',t);self.assertNotIn('mkdir ',t)
@@ -303,13 +321,169 @@ sb_state() { printf '%s\n' "$SB"; }
             (gpu/name).write_text(value+'\n')
         section=SOURCE[SOURCE.index('# --- 2c. CPU / GPU frequency policy'):SOURCE.index('# --- 2b2. dma-heap device node')]
         section=section.replace('/sys/devices/system/cpu/cpu0/cpufreq',str(cpu)).replace('/sys/class/devfreq/13010000.gpu',str(gpu))
-        return f'STAGE={stage}\n'+section,cpu,gpu,stage
+        rates=self.p/'schedutil';rates.mkdir();(rates/'rate_limit_us').write_text('10000\n')
+        section=section.replace('/sys/devices/system/cpu/cpufreq/policy0/schedutil',str(rates))
+        section=section.replace('/sys/devices/system/cpu/cpufreq/schedutil',str(self.p/'absent-schedutil'))
+        self.assertNotIn('/sys/',section,'frequency fixture must never access host sysfs')
+        cap=next(line for line in SOURCE.splitlines() if line.startswith('CPU_CAP_KHZ='))
+        return f'STAGE={stage}\n{cap}\n'+section,cpu,gpu,stage
+    def early_frequency_functions(self,cpu):
+        section=SOURCE[SOURCE.index('CPU_CAP_KHZ='):SOURCE.index('# --storage-only belongs')]
+        return section.replace('/sys/devices/system/cpu/cpu0/cpufreq',str(cpu))
+    def test_early_cap_never_raises_lower_existing_maximum(self):
+        _,cpu,gpu,_=self.frequency_setup()
+        (cpu/'scaling_max_freq').write_text('806000\n')
+        rc,t=self.run_shell('early_cpu_cap',self.early_frequency_functions(cpu))
+        self.assertEqual(rc,0);self.assertIn('PROP z1stage.cpu_early ready',t)
+        self.assertEqual((cpu/'scaling_max_freq').read_text(),'806000\n')
+        self.assertEqual((cpu/'scaling_min_freq').read_text(),'598000\n')
+        self.assertEqual((cpu/'scaling_governor').read_text(),'ondemand\n')
+        self.assertEqual((gpu/'governor').read_text(),'simple_ondemand\n')
+    def test_early_cap_requires_advertised_frequency(self):
+        _,cpu,_,_=self.frequency_setup()
+        (cpu/'scaling_available_frequencies').write_text('598000 806000 1300000\n')
+        rc,t=self.run_shell('early_cpu_cap',self.early_frequency_functions(cpu))
+        self.assertNotEqual(rc,0);self.assertIn('PROP z1stage.cpu_early unsupported',t)
+        self.assertEqual((cpu/'scaling_max_freq').read_text(),'1300000\n')
+    def test_early_cap_read_or_invalid_policy_failures_never_write(self):
+        _,cpu,_,_=self.frequency_setup()
+        for value in ('','bad','598000:1','9999999999999999999999','1209000'):
+            with self.subTest(value=value):
+                (cpu/'scaling_min_freq').write_text(value+'\n');self.trace.write_text('')
+                rc,t=self.run_shell('early_cpu_cap',self.early_frequency_functions(cpu))
+                self.assertNotEqual(rc,0);self.assertNotIn('cpu-early: ready',t)
+                self.assertEqual((cpu/'scaling_max_freq').read_text(),'1300000\n')
+        (cpu/'scaling_min_freq').unlink();self.trace.write_text('')
+        rc,t=self.run_shell('early_cpu_cap',self.early_frequency_functions(cpu))
+        self.assertNotEqual(rc,0);self.assertIn('PROP z1stage.cpu_early failed',t)
+        self.assertEqual((cpu/'scaling_max_freq').read_text(),'1300000\n')
+    def test_early_cap_write_failure_is_not_ready(self):
+        _,cpu,_,_=self.frequency_setup()
+        (cpu/'scaling_max_freq').unlink();(cpu/'scaling_max_freq').mkdir()
+        body=(f'cat() {{ if [ "$1" = "{cpu}/scaling_max_freq" ]; then '
+              'printf "1300000\\n"; else /bin/cat "$@"; fi; }; early_cpu_cap')
+        rc,t=self.run_shell(body,self.early_frequency_functions(cpu))
+        self.assertNotEqual(rc,0);self.assertIn('failed cap write',t)
+        self.assertNotIn('cpu-early: ready',t)
+        self.assertEqual((cpu/'scaling_min_freq').read_text(),'598000\n')
+    def test_early_cap_detects_concurrent_governor_change(self):
+        _,cpu,_,_=self.frequency_setup()
+        body=(f'cat() {{ if [ "$1" = "{cpu}/scaling_governor" ] && '
+              f'[ "$(/bin/cat {cpu}/scaling_max_freq)" = 1001000 ]; then '
+              'printf "external\\n"; else /bin/cat "$@"; fi; }; early_cpu_cap')
+        rc,t=self.run_shell(body,self.early_frequency_functions(cpu))
+        self.assertNotEqual(rc,0);self.assertIn('concurrent policy change',t)
+        self.assertNotIn('cpu-early: ready',t)
+    def test_later_policy_preserves_early_cap(self):
+        section,cpu,_,_=self.frequency_setup()
+        rc,t=self.full_storage_run(cpu=cpu);self.assertEqual(rc,0)
+        rc,t=self.run_shell(section,funcs='');self.assertEqual(rc,0)
+        self.assertEqual((cpu/'scaling_max_freq').read_text(),'1001000\n')
+        self.assertEqual((cpu/'scaling_min_freq').read_text(),'806000\n')
+        self.assertEqual((cpu/'scaling_governor').read_text(),'schedutil\n')
+    def test_later_policy_never_raises_lower_existing_ceiling(self):
+        section,cpu,_,_=self.frequency_setup()
+        (cpu/'scaling_max_freq').write_text('806000\n')
+        rc,t=self.run_shell(section,funcs='');self.assertEqual(rc,0)
+        self.assertEqual((cpu/'scaling_max_freq').read_text(),'806000\n')
+    def test_later_policy_invalid_or_unreadable_max_never_writes_cpu(self):
+        section,cpu,_,_=self.frequency_setup()
+        for value in ('','bad','9999999999999999999999',None):
+            with self.subTest(value=value):
+                maximum=cpu/'scaling_max_freq';maximum.unlink(missing_ok=True)
+                if value is not None:maximum.write_text(value+'\n')
+                self.trace.write_text('')
+                rc,t=self.run_shell(section,funcs='');self.assertEqual(rc,0)
+                self.assertIn('PROP z1stage.cpufreq failed',t)
+                self.assertEqual((cpu/'scaling_min_freq').read_text(),'598000\n')
+                self.assertEqual((cpu/'scaling_governor').read_text(),'ondemand\n')
+                if value is not None:self.assertEqual(maximum.read_text(),value+'\n')
+                else:self.assertFalse(maximum.exists())
+    def cat_error_after_output(self,path,cpu,after_write=True):
+        when=(f'[ "$(/bin/cat {shlex.quote(str(cpu/"scaling_max_freq"))})" = 1001000 ]'
+              if after_write else ':')
+        return ('cat() { /bin/cat "$@"; _mock_rc=$?; '
+                '[ "$_mock_rc" -eq 0 ] || return "$_mock_rc"; '
+                f'if [ "$1" = {shlex.quote(str(path))} ] && {when}; then return 8; fi; '
+                'return 0; }; ')
+    def test_early_cap_rejects_valid_readback_text_with_read_error(self):
+        _,cpu,_,_=self.frequency_setup()
+        for name in ('scaling_max_freq','scaling_min_freq','scaling_governor'):
+            with self.subTest(name=name):
+                (cpu/'scaling_max_freq').write_text('1300000\n');self.trace.write_text('')
+                body=self.cat_error_after_output(cpu/name,cpu)+'early_cpu_cap'
+                rc,t=self.run_shell(body,self.early_frequency_functions(cpu))
+                self.assertNotEqual(rc,0);self.assertIn('PROP z1stage.cpu_early failed',t)
+                self.assertNotIn('cpu-early: ready',t)
+    def test_later_policy_rejects_valid_original_max_with_read_error(self):
+        section,cpu,_,_=self.frequency_setup()
+        body=self.cat_error_after_output(cpu/'scaling_max_freq',cpu,after_write=False)+section
+        rc,t=self.run_shell(body,funcs='');self.assertEqual(rc,0)
+        self.assertIn('PROP z1stage.cpufreq failed',t)
+        self.assertNotIn('PROP z1stage.cpufreq ready',t)
+        self.assertEqual((cpu/'scaling_max_freq').read_text(),'1300000\n')
+        self.assertEqual((cpu/'scaling_min_freq').read_text(),'598000\n')
+        self.assertEqual((cpu/'scaling_governor').read_text(),'ondemand\n')
+    def test_later_policy_rejects_valid_readback_text_with_read_error(self):
+        section,cpu,_,_=self.frequency_setup()
+        for name in ('scaling_max_freq','scaling_min_freq','scaling_governor'):
+            with self.subTest(name=name):
+                (cpu/'scaling_max_freq').write_text('1300000\n')
+                (cpu/'scaling_min_freq').write_text('598000\n')
+                (cpu/'scaling_governor').write_text('ondemand\n');self.trace.write_text('')
+                body=self.cat_error_after_output(cpu/name,cpu)+section
+                rc,t=self.run_shell(body,funcs='');self.assertEqual(rc,0)
+                self.assertIn('PROP z1stage.cpufreq failed',t)
+                self.assertNotIn('PROP z1stage.cpufreq ready',t)
+    def test_early_cap_android_mksh_syntax_and_behavior(self):
+        qemu=shutil.which('qemu-arm'); unshare=shutil.which('unshare')
+        guest=Path(__file__).resolve().parents[3]/'out/z1_recovery_20261112_233945/android_shell_check/root'
+        shell=guest/'system/bin/sh'
+        if not qemu or not unshare or not shell.is_file():
+            self.skipTest('requires archived Android mksh, QEMU and user/PID namespaces')
+        self.assertEqual(hashlib.sha256(shell.read_bytes()).hexdigest(),
+                         '77fe8e17219ddd2b8387df84fdede19b30ecf705491a47b66224cb57782d6fe8')
+        command=[unshare,'-Urpf','--mount-proc',qemu,'-L',str(guest),str(shell)]
+        syntax=subprocess.run(command+['-n',str(SOURCE_PATH)],
+                              env=self.env,text=True,capture_output=True,timeout=15)
+        self.assertEqual(syntax.returncode,0,syntax.stderr)
+        _,cpu,_,_=self.frequency_setup()
+        stubs=r'''
+set_prop() { printf 'PROP %s\n' "$*"; }
+log() { printf 'LOG %s\n' "$*"; }
+cat() {
+    IFS= read -r _line < "$1" || return 1
+    printf '%s\n' "$_line"
+    if [ "${mock_bad_path:-}" = "$1" ] && [ "$_line" = 1001000 ]; then return 8; fi
+    return 0
+}
+grep() {
+    [ "$1" = -qw ] || return 2
+    IFS= read -r _freqs < "$3" || return 2
+    for _freq in $_freqs; do [ "$_freq" = "$2" ] && return 0; done
+    return 1
+}
+'''
+        for maximum,bad_read in (('1300000',False),('806000',False),('1300000',True)):
+            with self.subTest(maximum=maximum,bad_read=bad_read):
+                (cpu/'scaling_max_freq').write_text(maximum+'\n')
+                code=(stubs+'\n'+self.early_frequency_functions(cpu)+'\nmock_bad_path='+
+                      shlex.quote(str(cpu/'scaling_max_freq') if bad_read else '')+'\nearly_cpu_cap')
+                result=subprocess.run(command+['-c',code],env=dict(self.env,TMPDIR=str(self.p)),
+                                      text=True,capture_output=True,timeout=15)
+                self.assertEqual(result.returncode,1 if bad_read else 0,result.stderr)
+                self.assertIn('PROP z1stage.cpu_early '+('failed' if bad_read else 'ready'),result.stdout)
+                self.assertEqual((cpu/'scaling_max_freq').read_text(),
+                                 ('1001000' if maximum=='1300000' else maximum)+'\n')
+                self.assertEqual((cpu/'scaling_min_freq').read_text(),'598000\n')
+                self.assertEqual((cpu/'scaling_governor').read_text(),'ondemand\n')
     def test_supported_frequency_policy_readback(self):
         section,cpu,gpu,stage=self.frequency_setup();rc,t=self.run_shell(section,funcs='')
         self.assertEqual(rc,0);self.assertIn('unsupported oc_level=oc',t)
         self.assertEqual((stage/'oc_level').read_text(),'safe\n')
         self.assertEqual((cpu/'scaling_min_freq').read_text(),'806000\n')
-        self.assertEqual((cpu/'scaling_max_freq').read_text(),'1300000\n')
+        self.assertEqual((cpu/'scaling_max_freq').read_text(),'1001000\n')
+        self.assertEqual((self.p/'schedutil/rate_limit_us').read_text(),'2000\n')
         self.assertEqual((gpu/'max_freq').read_text(),'416000000\n')
         self.assertIn('PROP z1stage.cpufreq ready',t);self.assertIn('PROP z1stage.devfreq ready',t)
     def test_unsupported_frequency_does_not_write(self):
