@@ -1,0 +1,94 @@
+--- a/drivers/power/supply/z1_charger.c
++++ b/drivers/power/supply/z1_charger.c
+@@ -169,6 +169,10 @@
+  * LK watchdog state cannot be established while the bus is failing.
+  */
+ struct z1_charger {
++	/* Diagnostic image only. Protected by the existing charger lock. */
++	u64 diag_last_ms, diag_sample_ms;
++	unsigned int diag_count;
++	int diag_min_mv;
+ 	struct device *dev;
+ 	struct regmap *regmap;
+ 	struct power_supply *psy;
+@@ -814,6 +818,11 @@
+ 			int bv = z1_adc_mv(chg->chan_batsns);
+ 			int iv = z1_adc_mv(chg->chan_isense);
+ 
++			if (bv > 0 && ktime_get_boottime_seconds() < 180) {
++				if (!chg->diag_count || bv < chg->diag_min_mv)
++					chg->diag_min_mv = bv;
++				chg->diag_count++;
++			}
+ 			if (bv > 0 && iv > 0) {
+ 				b[n] = bv;
+ 				i[n] = iv;
+@@ -944,6 +953,22 @@
+ 	}
+ 	chg->decision = z1_evaluate(&chg->session, &chg->sample, chg->mode,
+ 				    chg->calibrated, chg->charging, now);
++	if (now < 180000) {
++		const struct z1_sample *s = &chg->sample;
++
++		if (now - chg->diag_last_ms >= 1000) {
++			dev_info(chg->dev,
++				 "[z1adc] window_ms=%llu gap_ms=%llu n=%u min_mv=%d bat=%d is=%d vcdt=%d valid=%d pre_en=%d dec=%d two_wire=%d temp_dC=%d pmic=%d cpu=%d\n",
++				 now - chg->diag_last_ms, now - chg->diag_sample_ms,
++				 chg->diag_count, chg->diag_count ? chg->diag_min_mv : -1,
++				 s->batsns_mv, s->isense_mv, s->vcdt_mv, s->valid,
++				 !!(c0 & Z1_CHR_CON0_CHR_EN), chg->decision,
++				 s->two_wire_fallback, s->temp_decic, s->pmic_mc, s->cpu_mc);
++			chg->diag_last_ms = now;
++			chg->diag_count = 0;
++		}
++		chg->diag_sample_ms = now;
++	}
+ 	switch (chg->decision) {
+ 	case Z1_OVERVOLTAGE:
+ 		chg->fault_latched |= chg->sample.batsns_mv >= 4200 ?
+--- a/fs/pstore/ram.c
++++ b/fs/pstore/ram.c
+@@ -719,6 +719,35 @@
+ 	return 0;
+ }
+ 
++/* Diagnostic image only. Read the saved copy before console registration. */
++static void z1_replay_tail(struct persistent_ram_zone *zone)
++{
++	char line[201];
++	const unsigned char *buf;
++	size_t n, i, used = 0, lines = 0;
++
++	if (!zone || !of_machine_is_compatible("jbo,z1"))
++		return;
++	n = persistent_ram_old_size(zone);
++	buf = persistent_ram_old(zone);
++	pr_info("[z1prev] console bytes=%zu\n", n);
++	if (!buf || !n)
++		return;
++	for (i = n > 4096 ? n - 4096 : 0; i < n && lines < 64; i++) {
++		unsigned char c = buf[i];
++
++		if (c != '\n' && used < sizeof(line) - 1)
++			line[used++] = c >= 32 && c <= 126 ? c : '.';
++		if (c == '\n' || i + 1 == n) {
++			line[used] = 0;
++			if (used && !strstr(line, "[z1prev]"))
++			lines++;
++				pr_info("[z1prev] %s\n", line);
++			used = 0;
++		}
++	}
++}
++
+ static int ramoops_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -846,6 +875,7 @@
+ 		}
+ 	}
+ 
++	z1_replay_tail(cxt->cprz);
+ 	err = pstore_register(&cxt->pstore);
+ 	if (err) {
+ 		pr_err("registering with pstore failed\n");
