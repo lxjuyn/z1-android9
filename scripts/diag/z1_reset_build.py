@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Package the isolated Z1 diagnostic build. Never change the source boot."""
 from pathlib import Path
+import gzip
 import hashlib
+import struct
 import subprocess
 import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from z1_prepare_recovery_boot import (contents, cpio, dt_read, make_image,
+from z1_prepare_recovery_boot import (contents, cpio, dt_read, encode, make_image,
                                       replace_once, require, split_boot)
 
 BASE = "3a253bd02ebf0f6f4d40b2289b2f05307c948eb5b8d69393f632be03c79fff6d"
@@ -33,13 +35,19 @@ def build(base, tree, dest):
                       "/system/bin/sh /z1_reset_probe.sh\n").encode()
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
-        (tmp / "old").write_bytes(old)
-        (tmp / "rc").write_bytes(rc)
-        subprocess.run([sys.executable, str(HERE.parent / "z1_ramdisk_edit.py"),
-                        str(tmp / "old"), str(tmp / "new"), "--replace",
-                        f"init.z1.rc={tmp / 'rc'}", "--add", f"{PROBE}={HERE / PROBE}",
-                        "--mode", f"{PROBE}=0755"], check=True)
-        root = (tmp / "new").read_bytes()
+        body, records = cpio(old)
+        prior = {r["name"]: body[r["pos"]:r["file_end"]] for r in records}
+        entry = next(r for r in records if r["name"] == "init.z1.rc")
+        trailer = records[-1]["pos"]
+        name = PROBE.encode() + b"\0"
+        fields = [max(r["fields"][0] for r in records) + 1, 0o100755, 0, 0, 1,
+                  0, 0, 0, 0, 0, 0, len(name), 0]
+        head = b"070701" + b"".join(b"%08x" % x for x in fields) + name
+        probe = encode(head + bytes(-len(head) % 4), (HERE / PROBE).read_bytes())
+        edited = (body[:entry["pos"]] + encode(body[entry["pos"]:entry["hdr_end"]], rc)
+                  + body[entry["file_end"]:trailer] + probe + body[trailer:])
+        gz = gzip.compress(edited, compresslevel=9, mtime=0)
+        root = old[:4] + struct.pack("<I", len(gz)) + old[8:512] + gz
         path = tmp / "dtb"
         path.write_bytes(dt)
         start = int(dt_read(path, "/chosen", "linux,initrd-start"), 16)
@@ -56,6 +64,10 @@ def build(base, tree, dest):
         require((zz, dd, rr) == (z, path.read_bytes(), root), "payload mismatch")
         require(int(dt_read(path, "/chosen", "linux,initrd-end"), 16) == end, "DT end")
         body, records = cpio(rr)
+        for r in records:
+            if r["name"] not in ("init.z1.rc", PROBE):
+                require(prior[r["name"]] == body[r["pos"]:r["file_end"]],
+                        "unrelated cpio record changed")
         require(contents(body, records) == {**original, "init.z1.rc": rc,
                 PROBE: (HERE / PROBE).read_bytes()}, "unexpected ramdisk changes")
         require(next(r for r in records if r["name"] == PROBE)["fields"][1]
