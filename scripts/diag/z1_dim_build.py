@@ -9,6 +9,7 @@ from z1_reset_trials import change_end
 from z1_prepare_recovery_boot import contents, cpio, edit_rootfs, make_image, require, split_boot
 
 BASES = {
+    '69fad83ea4427be8ec84286fbbf26c5e7c0c88369ef9e7fbe96971b8b57973ac',
     '355d3b7109c455fe289e07917abc205588bd7118232817f4eebc8ad0df435f32',
     '10a6c17e08b473249c8bb8f2bc85715d5ffabcec0a66f983d55d5764d5c42dfa',
 }

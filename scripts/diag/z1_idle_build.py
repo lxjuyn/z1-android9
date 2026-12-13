@@ -73,8 +73,42 @@ def idle_policy(src):
                            f'IFS= read -r _{key} 2>/dev/null < {node} && [ "$_{key}" =')
     src = replace_once(src, 'run_load_guard() {', (HERE/'z1_screen_budget.sh').read_text() + '\n'
                        + 'run_load_guard() {\n    _off_ticks=0\n    _last_display=active')
-    return replace_once(src, '        if [ "$_applied" !=',
-                        '        screen_budget\n        if [ "$_applied" !=')
+    src = replace_once(src, '    _applied=\n    while true;', '''    _applied_cpu=
+    _applied_gpu=
+    _last_applied=
+    _retry_gpu=0
+    while true;''')
+    # A missing devfreq attribute must not hold back CPU recovery or repeatedly
+    # rewrite the CPU cap. Back off failed GPU writes, except on display changes.
+    start = src.index('        if [ "$_applied" !=')
+    end = src.index('        _last_phase=$_phase', start)
+    src = src[:start] + '''        screen_budget
+        if [ "$_applied_cpu" != "$_max" ]; then
+            _applied_cpu=
+            if set_cpu_max "$_max"; then _applied_cpu=$_max; fi
+        fi
+        if [ "$_applied_gpu" != "$_poll" ]; then
+            if [ "$_retry_gpu" -gt 0 ] && [ "$_last_poll" = "$_poll" ]; then
+                _retry_gpu=$((_retry_gpu - 1))
+            else
+                _applied_gpu=
+                if set_gpu_poll "$_poll"; then
+                    _applied_gpu=$_poll
+                    _retry_gpu=0
+                else
+                    _retry_gpu=4
+                fi
+            fi
+        fi
+        _last_poll=$_poll
+        _applied="${_applied_cpu:-na}/${_applied_gpu:-na}"
+        if [ "$_last_phase" != "$_phase" ] || [ "$_next_mode" != "$_z1_pm_mode" ] ||
+           [ "$_last_applied" != "$_applied" ]; then
+            log "phase=$_phase power=$_next_mode source=$_source vbat=$_vbat applied=$_applied"
+        fi
+        _last_applied=$_applied
+''' + src[end:]
+    return replace_once(src, '[ -n "$_applied" ]', '[ "$_applied_cpu" = "$_max" ]')
 
 
 def build(base, dest, cc):

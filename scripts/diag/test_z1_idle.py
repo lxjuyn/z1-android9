@@ -25,6 +25,15 @@ class Idle(unittest.TestCase):
         self.assertEqual(values[-4:], [(1300000,15),(806000,50),(598000,50),(598000,50)])
         self.assertEqual(self.shutdown, [8])
 
+    def test_gpu_failure_does_not_block_cpu(self):
+        seq = [('desktop', 'battery', 3950000)] * 6
+        values = self.run_loop(seq, gpu_failure=True)
+        self.assertEqual(self.attempts, ['1', '6'])
+        self.assertEqual(self.caps, ['806000', '1001000'])
+        self.assertEqual(self.cpu1, '1')
+        self.assertEqual(values[2:5], [(1001000, 25)] * 3)
+        self.assertEqual(values[-1], (1001000, 15))
+
     def test_probe_disabled(self):
         rc = (desktop.DEST/'init.z1.rc').read_text()
         self.assertIn('service z1_sleep_probe /z1_sleep_probe\n    disabled\n    oneshot', rc)

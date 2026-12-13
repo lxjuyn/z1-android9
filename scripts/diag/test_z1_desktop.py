@@ -31,7 +31,7 @@ sleep() {
 
 
 class Desktop(unittest.TestCase):
-    def run_loop(self, seq, gates=None):
+    def run_loop(self, seq, gates=None, gpu_failure=False):
         files = contents(*cpio(split_boot((DEST / 'boot_desktop.img').read_bytes())[-1]))
         stage = files["z1stage_boot.sh"]
         self.assertIn(b'CPU_CAP_KHZ=806000', stage)
@@ -58,12 +58,27 @@ class Desktop(unittest.TestCase):
                 p = Path(tmp) / path
                 p.parent.mkdir(exist_ok=True, parents=True)
                 p.write_text(str(val) + "\n")
+            if gpu_failure:
+                cpu1 = Path(tmp)/'sys/devices/system/cpu/cpu1/online'
+                cpu1.parent.mkdir(parents=True)
+                cpu1.write_text("0\n")
+                body = body.replace('run_load_guard() {', """
+set_gpu_poll() {
+    echo "$tick" >> attempts
+    if [ "$tick" -lt 5 ]; then return 1; fi
+    checked_write "$gpu" "$1"
+}
+run_load_guard() {""").replace('_scm_want=$1', 'echo "$1" >> caps; _scm_want=$1')
             cmd = ["unshare", "-Urpf", "--mount-proc", "qemu-arm", "-L", GUEST, GUEST / "system/bin/sh"]
             subprocess.run(cmd + ["-n", DEST.resolve() / 'z1_pm_guard.sh'], check=True, timeout=15)
             result = subprocess.run(cmd + ["-c", STUB + "\n".join(setup) + "\n" + body],
                                     cwd=tmp, env={"PATH": "/usr/bin:/bin", "TMPDIR": tmp},
                                     timeout=20, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
+            if gpu_failure:
+                self.cpu1 = cpu1.read_text().strip()
+                self.attempts = (Path(tmp)/'attempts').read_text().split()
+                self.caps = (Path(tmp)/'caps').read_text().split()
             states = [line.split() for line in result.stdout.splitlines() if 'sys.powerctl' not in line]
             self.assertEqual(len(states), len(seq), result.stdout)
             self.assertEqual([int(row[-1]) for row in states], [2 if x[0] == 'desktop' else 1 for x in seq])
