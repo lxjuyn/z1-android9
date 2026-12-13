@@ -31,7 +31,7 @@ sleep() {
 
 
 class Desktop(unittest.TestCase):
-    def run_loop(self, seq):
+    def run_loop(self, seq, gates=None):
         files = contents(*cpio(split_boot((DEST / 'boot_desktop.img').read_bytes())[-1]))
         stage = files["z1stage_boot.sh"]
         self.assertIn(b'CPU_CAP_KHZ=806000', stage)
@@ -39,6 +39,7 @@ class Desktop(unittest.TestCase):
         body = (script[script.index("checked_write()"):script.index('if [ "$1" = --settings ]')]
                 + script[script.index("set_gpu_poll()"):])
         body = body.replace("/sys/", "./sys/").replace("/proc/", "./proc/").replace("/system/bin/", "")
+        gate = "sys/class/leds/lcd-backlight/display_blank"
         setup = [f"cpu={CPU}", f"gpu={GPU}", "tick=0", "advance() {",
                  "tick=$((tick+1))", "case $tick in"]
         for tick, (phase, source, voltage) in enumerate(seq, 1):
@@ -46,10 +47,12 @@ class Desktop(unittest.TestCase):
             online = int(source != "battery")
             diag = (f"mode=protect calibrated=1 online={online} charging={charging} pending=0 "
                     f"faults=0x0 error=0 last_policy={source} target_mv=4050 cv_code=24 valid=1 batsns_mv=3950")
-            setup += [f"{tick}) phase={phase}", f"echo {online} > {USB}/online",
+            display = ":" if gates is None else f"echo {gates[tick-1]} > {gate}"
+            setup += [f"{tick}) phase={phase}", display, f"echo {online} > {USB}/online",
                       f"echo '{diag}' > {USB}/charge_diag", f"echo {voltage} > {BAT}/voltage_now", ";;"]
         setup += ["*) exit 0 ;;", "esac", "}", "advance"]
         with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp)/gate).parent.mkdir(parents=True)
             for path, val in {CPU: 806000, GPU: 25, f"{USB}/health": "Good", f"{USB}/status": "Charging",
                               f"{USB}/charge_mode": "protect", f"{BAT}/present": 1, "proc/cmdline": ""}.items():
                 p = Path(tmp) / path
