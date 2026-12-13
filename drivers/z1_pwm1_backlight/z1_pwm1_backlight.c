@@ -43,11 +43,38 @@ static void enable_channel(struct z1_bl *bl, bool enable)
 		writel(enable ? value | CHANNEL : value & ~CHANNEL, bl->base + ENABLE);
 }
 
+/*
+ * Android Pie already converts slider gamma to linear levels (minimum 10).
+ * On Z1, LK emits 32 high bits. Give the bottom of the slider one pulse
+ * and spread the remaining steps over the usable input range. Each entry
+ * is the largest Android level for a particular nonzero pulse count.
+ * Leave other LK patterns on the generic mapping.
+ */
+static unsigned int pulse_count(unsigned int high, unsigned int level)
+{
+	static const unsigned char limit[] = {
+		 12,  20,  32,  45,  57,  69,  80,  91,
+		102, 112, 122, 131, 140, 149, 157, 165,
+		173, 180, 187, 194, 201, 207, 213, 219,
+		225, 230, 235, 240, 245, 249, 253, 255,
+	};
+	unsigned int i;
+
+	if (!level)
+		return 0;
+	if (high != ARRAY_SIZE(limit))
+		return DIV_ROUND_UP(high * level, LEVELS);
+	for (i = 0; i < ARRAY_SIZE(limit); i++)
+		if (level <= limit[i])
+			return i + 1;
+	return high;
+}
+
 /* Keep the factory high-bit ordering and maximum duty. */
 static u64 fifo_data(struct z1_bl *bl, unsigned int level)
 {
 	u64 data = bl->factory_data;
-	unsigned int keep = DIV_ROUND_UP(bl->factory_high * level, LEVELS);
+	unsigned int keep = pulse_count(bl->factory_high, level);
 
 	while (keep < bl->factory_high) {
 		data &= data - 1;

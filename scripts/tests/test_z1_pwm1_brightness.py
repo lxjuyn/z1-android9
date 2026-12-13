@@ -26,7 +26,7 @@ class Pwm1BrightnessTests(unittest.TestCase):
         source = SOURCE.read_text()
         constants = "\n".join(re.findall(r"^#define (?:ENABLE|CHANNEL|DATA0|DATA1|LEVELS)\s+[^\n]+", source, re.M))
         functions = "\n\n".join(body(source, name) for name in
-                                 ("enable_channel", "fifo_data", "apply_locked",
+                                 ("enable_channel", "pulse_count", "fifo_data", "apply_locked",
                                   "set_brightness", "get_brightness"))
         harness = r'''
 #include <assert.h>
@@ -35,6 +35,7 @@ class Pwm1BrightnessTests(unittest.TestCase):
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
 #define BIT(n) (1u << (n))
 #define DIV_ROUND_UP(a,b) (((a)+(b)-1)/(b))
 #define lower_32_bits(x) ((uint32_t)(x))
@@ -94,6 +95,10 @@ static void check_range(u64 factory, unsigned high, u64 emitted_mask) {
         u64 data = registers[DATA0/4] | ((u64)registers[DATA1/4] << 32);
         unsigned active = __builtin_popcountll(data & emitted_mask);
         assert(active > 0 && active <= high && active >= previous);
+        unsigned original = DIV_ROUND_UP(high * scaled, LEVELS);
+        assert(active <= original);
+        if (high != 32) assert(active == original);
+        if (high == 32) assert(active <= previous + 1);
         assert(!(data & ~factory));
         assert((data & ~emitted_mask) == (factory & ~emitted_mask));
         assert(writes <= 3);
@@ -118,6 +123,14 @@ static void check_range(u64 factory, unsigned high, u64 emitted_mask) {
     assert(!bl.requested && !(registers[ENABLE/4] & CHANNEL));
 }
 int main(void) {
+    assert(pulse_count(32, 0) == 0);
+    /* Pie slider positions 0, 25, 50, 75, 90 and 100 percent. */
+    assert(pulse_count(32, 10) == 1);
+    assert(pulse_count(32, 15) == 2);
+    assert(pulse_count(32, 30) == 3);
+    assert(pulse_count(32, 75) == 7);
+    assert(pulse_count(32, 153) == 15);
+    assert(pulse_count(32, 255) == 32);
     /* Runtime LK control=0x3f01 => STOP=31: upper data bits are ignored. */
     check_range(UINT64_C(0x020f969bffffffff), 32, UINT64_C(0xffffffff));
     check_range(UINT64_C(0xffffffffffffffff), 64, UINT64_MAX);
