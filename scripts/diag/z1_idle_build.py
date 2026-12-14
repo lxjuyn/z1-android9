@@ -122,6 +122,10 @@ def build(base, dest, cc):
     subprocess.run(['sh', '-n'], input=guard, text=True, check=True)
     rc = files['init.z1.rc'].decode()
     rc = rc[:rc.index('# R3: never suspend')] + '# PMIC wake and charger suspend are unverified.\n' + rc[rc.index('# R3d:'):]
+    package(hdr, kh, kernel, dt, root, files, guard, rc, {}, dest, cc)
+
+
+def package(hdr, kh, kernel, dt, root, files, guard, rc, extra, dest, cc):
     rc += '''
 # Explicit lab test only. init restores the guard even if the helper crashes.
 service z1_sleep_probe /z1_sleep_probe
@@ -134,7 +138,7 @@ service z1_sleep_probe /z1_sleep_probe
 on property:init.svc.z1_sleep_probe=stopped
     write /sys/power/wake_lock z1diag
 '''
-    edits = {'z1_pm_guard.sh': guard.encode(), 'init.z1.rc': rc.encode()}
+    edits = {**extra, 'z1_pm_guard.sh': guard.encode(), 'init.z1.rc': rc.encode()}
     new, binary = add_probe(edit_rootfs(root, edits), cc)
     edits['z1_sleep_probe'] = binary
     dtb, end = change_end(dt, root, new)
