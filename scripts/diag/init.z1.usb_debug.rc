@@ -26,7 +26,7 @@ on property:ro.persistent_properties.ready=true && property:ro.secure=1 && prope
     exec u:r:init:s0 root root -- /system/bin/sh -c "getprop persist.z1.usb.migrated | grep -qx 1 || { setprop persist.sys.usb.config adb && setprop persist.z1.usb.migrated 1; }"
     setprop sys.usb.config ${persist.sys.usb.config}
     # MUSB's .N.auto is assigned at probe. Require one matching UDC.
-    exec u:r:init:s0 root root -- /system/bin/sh -c "set -- /sys/class/udc/musb-hdrc.*.auto; [ $$# -eq 1 ] && [ -d $$1 ] && [ -e /dev/usb-ffs/adb/ep0 ] && setprop sys.usb.controller $${1##*/} && setprop sys.z1.ffs.mounted 1"
+    exec u:r:init:s0 root root -- /system/bin/sh -c "cd /sys/class/udc && [ -d musb-hdrc.*.auto ] && [ -e /dev/usb-ffs/adb/ep0 ] && setprop sys.usb.controller `echo musb-hdrc.*.auto` && setprop sys.z1.ffs.mounted 1"
 
 service adbd /system/bin/adbd
     class core
@@ -42,7 +42,7 @@ on property:sys.usb.config=adb && property:sys.z1.ffs.mounted=1
 on property:sys.usb.ffs.ready=1 && property:sys.usb.config=adb && property:sys.z1.ffs.mounted=1 && property:init.svc.adbd=running
     symlink /config/usb_gadget/g1/functions/ffs.adb /config/usb_gadget/g1/configs/b.1/f1
     write /config/usb_gadget/g1/UDC ${sys.usb.controller}
-    exec u:r:init:s0 root root -- /system/bin/sh -c "grep -Fxq $$(getprop sys.usb.controller) /config/usb_gadget/g1/UDC && setprop sys.usb.state adb"
+    exec u:r:init:s0 root root -- /system/bin/sh -c "cd /sys/class/udc && [ -d musb-hdrc.*.auto ] && grep -Fxq musb-hdrc.*.auto /config/usb_gadget/g1/UDC && setprop sys.usb.state adb"
 
 # Mainline configfs expects an empty line for unbind.
 on property:sys.usb.config=none && property:sys.z1.ffs.mounted=1
