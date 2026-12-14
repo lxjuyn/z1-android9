@@ -32,7 +32,7 @@ sleep() {
 
 class Desktop(unittest.TestCase):
     def run_loop(self, seq, gates=None, gpu_failure=False):
-        files = contents(*cpio(split_boot((DEST / 'boot_desktop.img').read_bytes())[-1]))
+        files = contents(*cpio(split_boot((DEST / getattr(self, 'image', 'boot_desktop.img')).read_bytes())[-1]))
         stage = files["z1stage_boot.sh"]
         self.assertIn(b'CPU_CAP_KHZ=806000', stage)
         script = files["z1_pm_guard.sh"].decode()
@@ -47,8 +47,11 @@ class Desktop(unittest.TestCase):
             online = int(source != "battery")
             diag = (f"mode=protect calibrated=1 online={online} charging={charging} pending=0 "
                     f"faults=0x0 error=0 last_policy={source} target_mv=4050 cv_code=24 valid=1 batsns_mv=3950")
+            if source == 'fault':
+                diag = diag.replace('faults=0x0', 'faults=0x8')
+            health = 'Over current' if source == 'overcurrent' else 'Good'
             display = ":" if gates is None else f"echo {gates[tick-1]} > {gate}"
-            setup += [f"{tick}) phase={phase}", display, f"echo {online} > {USB}/online",
+            setup += [f"{tick}) phase={phase}", display, f"echo '{health}' > {USB}/health", f"echo {online} > {USB}/online",
                       f"echo '{diag}' > {USB}/charge_diag", f"echo {voltage} > {BAT}/voltage_now", ";;"]
         setup += ["*) exit 0 ;;", "esac", "}", "advance"]
         with tempfile.TemporaryDirectory() as tmp:

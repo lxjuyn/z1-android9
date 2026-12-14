@@ -19,8 +19,22 @@ class Start(unittest.TestCase):
 
     def test_gate(self):
         rc = self.files['init.z1.rc'].decode()
-        self.assertIn('on property:service.bootanim.exit=1 && property:init.svc.bootanim=stopped\n    start z1_starting', rc)
-        self.assertIn('on property:sys.boot_completed=1\n    stop z1_starting', rc)
+        gate = 'on property:service.bootanim.exit=1 && property:init.svc.bootanim=stopped\n    start '
+        stop = 'on property:sys.boot_completed=1\n    stop '
+        if 'service z1_gap ' in rc:
+            self.assertIn(gate+'z1_gap', rc)
+            self.assertIn(stop+'z1_gap\n    stop z1_starting', rc)
+            command = shlex.split(next(line for line in rc.splitlines() if line.startswith('service z1_gap ')))[-1]
+            stub = 'sleep() { echo wait "$1"; }; getprop() { echo "$complete"; }; setprop() { echo "$@"; }; '
+            for complete, output in [('1', ['wait 1']), ('', ['wait 1', 'ctl.start z1_starting'])]:
+                result = subprocess.run(['unshare','-Urpf','--mount-proc','qemu-arm','-L',GUEST,
+                                         GUEST/'system/bin/sh','-c',stub+command],
+                                        env=dict(os.environ,complete=complete),
+                                        text=True, capture_output=True, timeout=10)
+                self.assertEqual(result.stdout.splitlines(), output, result.stderr)
+        else:
+            self.assertIn(gate+'z1_starting', rc)
+            self.assertIn(stop+'z1_starting', rc)
         self.assertIn('/system/bin/timeout 35 ', rc)
         self.assertIn(b'sys.boot_completed', self.files['z1start.dex'])
         self.assertIn('安卓正在启动'.encode(), self.files['z1start.dex'])
