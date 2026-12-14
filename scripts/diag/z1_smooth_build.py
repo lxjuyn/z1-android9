@@ -97,16 +97,25 @@ service z1_gap /system/bin/sh -c "sleep 1 && ! getprop sys.boot_completed | grep
     return result
 
 
-def build(path, out):
+def dynamic(src):
+    extra = Path(__file__).with_name('z1_dynamic_ceiling.sh').read_text()
+    src = replace_once(src, 'run_load_guard() {', extra + '\nrun_load_guard() {\n    _good_ticks=0\n    _last_charge_ms=0')
+    return replace_once(src, '        screen_budget\n', '        screen_budget\n        dynamic_ceiling\n')
+
+
+def build(path, out, variant="control"):
     raw = path.read_bytes()
     require(hashlib.sha256(raw).hexdigest() == BASE, 'unexpected base')
     h, kh, kernel, dt, root = split_boot(raw)
     files = contents(*cpio(root))
+    require(variant in ('control', 'dynamic'), 'unknown variant')
     out.mkdir()
     for sf in (False, True):
         dest = out/('sf' if sf else 'control')
         dest.mkdir()
         edits = changes(files, sf)
+        if variant == 'dynamic':
+            edits['z1_pm_guard.sh'] = dynamic(edits['z1_pm_guard.sh'].decode()).encode()
         for name, data in edits.items():
             if name.endswith('.sh'):
                 subprocess.run(['sh','-n'], input=data, check=True)
@@ -125,4 +134,4 @@ def build(path, out):
 
 
 if __name__ == '__main__':
-    build(*map(Path, sys.argv[1:]))
+    build(Path(sys.argv[1]), Path(sys.argv[2]), *sys.argv[3:])
