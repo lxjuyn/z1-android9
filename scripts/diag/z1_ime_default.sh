@@ -1,7 +1,8 @@
 #!/system/bin/sh
 # Android 9 ime operates on the foreground user. Provision owner once only.
-target=com.sohu.inputmethod.sogou/.SogouIME
-stamp=/data/local/tmp/.z1_ime_v1
+target=com.sogou.ime.wear/com.sohu.inputmethod.sogou.ime.SogouIMS
+legacy=com.sohu.inputmethod.sogou/.SogouIME
+stamp=/data/local/tmp/.z1_ime_wear_v2
 [ ! -e "$stamp" ] || exit 0
 note() { log -t z1ime "$*"; }
 current() { settings --user 0 get secure default_input_method; }
@@ -10,7 +11,7 @@ select_ime() {
     ime list -a -s | grep -Fxq "$target" || return 1
     chosen=$(current) || return 1
     case "$chosen" in
-        ""|null) ;;
+        ""|null|"$legacy") ;;
         "$target") ime list -s | grep -Fxq "$target" && return 0 ;;
         */*) note "retaining previous input method"; return 0 ;;
         *) return 1 ;;
@@ -20,7 +21,7 @@ select_ime() {
     [ "$(am get-current-user)" = 0 ] || return 1
     chosen=$(current) || return 1
     case "$chosen" in
-        ""|null) ime set "$target" >/dev/null || return 1 ;;
+        ""|null|"$legacy") ime set "$target" >/dev/null || return 1 ;;
         "$target") ;;
         */*) return 0 ;;
         *) return 1 ;;

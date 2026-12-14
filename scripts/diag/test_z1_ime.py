@@ -7,7 +7,7 @@ import unittest
 from test_z1_reset_trials import GUEST
 
 CODE = Path(__file__).with_name('z1_ime_default.sh').read_text()
-TARGET = 'com.sohu.inputmethod.sogou/.SogouIME'
+TARGET = 'com.sogou.ime.wear/com.sohu.inputmethod.sogou.ime.SogouIMS'
 STUB = r'''
 am() { echo "$owner"; }
 settings() { echo "$selected"; }
@@ -33,7 +33,7 @@ class InputMethod(unittest.TestCase):
     def exercise(self, expect, selected='null', owner='0', found='yes', works='yes',
                  enabled='no', previous=False):
         with tempfile.TemporaryDirectory() as tmp:
-            marker = Path(tmp)/'.z1_ime_v1'
+            marker = Path(tmp)/'.z1_ime_wear_v2'
             if previous:
                 marker.mkdir()
             cmd = ['unshare', '-Urpf', '--mount-proc', 'qemu-arm', '-L', GUEST,
@@ -50,6 +50,10 @@ class InputMethod(unittest.TestCase):
     def test_first_boot(self):
         self.assertEqual(self.exercise(0), ['enable', 'set'])
         self.assertEqual(self.exercise(0, selected=TARGET, enabled='yes'), [])
+
+    def test_upgrade(self):
+        self.assertEqual(self.exercise(0, selected='com.sohu.inputmethod.sogou/.SogouIME'),
+                         ['enable', 'set'])
 
     def test_keep_choice(self):
         self.assertEqual(self.exercise(0, selected='other/.IME'), [])
