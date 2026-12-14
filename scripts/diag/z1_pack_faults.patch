@@ -1,0 +1,22 @@
+--- a/scripts/tests/test_z1_charger_faults.py
++++ b/scripts/tests/test_z1_charger_faults.py
+@@ -103,0 +104,3 @@
++            "static int z1_adc_mv(",
++            "static int z1_cs_code_to_ma(",
++            "static int z1_median3(",
+@@ -110 +112,0 @@
+-            "static int z1_adc_mv(",
+@@ -185,0 +188,5 @@
++#define ktime_get_boottime_seconds() (mock_time_ms / 1000)
++#define spin_lock_irqsave(l,f) ((f)=0)
++#define spin_unlock_irqrestore(l,f) ((void)(f))
++static int z1_relaxed_ocv_uv;
++static u64 z1_relaxed_ocv_seq;
+@@ -651,0 +659 @@
++	chg->sample.temp_decic = z1_ntc_decic(baton.mv);
+@@ -1419,0 +1428,5 @@
++	expect_property(&chg, POWER_SUPPLY_PROP_TEMP, 250);
++	CHECK(!chg.sample.valid && !chg.charging);
++	baton.error = -EIO;
++	CHECK(z1_charger_get_property(chg.psy, POWER_SUPPLY_PROP_TEMP, &val) == -ENODATA);
++	baton.error = 0;

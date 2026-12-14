@@ -129,6 +129,12 @@ def pack(root, dest):
         extra[n] = (0o100755,(HERE/n).read_bytes())
     for n in ('z1opt','z1data'):
         extra[n] = (0o100700,(dest/n).read_bytes())
+    return repack(root, dest, edits, extra)
+
+
+def repack(root, dest, edits, extra):
+    body, records = cpio(root)
+    old = contents(body, records)
     require(not extra.keys() & old.keys(), 'duplicate')
     ino = max(r['fields'][0] for r in records)
     parts = []

@@ -16,6 +16,10 @@ def policy(old):
     src = guard(old)
     pos = src.index('# Sourced into the diagnostic power guard')
     src = tune_guard(src[:pos] + idle_policy(src[pos:]))
+    return add_telemetry(src)
+
+
+def add_telemetry(src):
     log = Path(__file__).with_name('z1_standby_log.sh').read_text()
     src = replace_once(src, 'run_load_guard() {', log + '\nrun_load_guard() {')
     src = replace_once(src, '            check_shutdown\n',

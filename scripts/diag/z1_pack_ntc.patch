@@ -1,0 +1,64 @@
+--- a/drivers/power/supply/generic-adc-battery.c
++++ b/drivers/power/supply/generic-adc-battery.c
+@@ -61,0 +62 @@
++	u32 design_uah;
+@@ -415 +416,2 @@
+-					if (abs(rel_soc - cur_soc) >= 8) {
++					/* Consume stale or early samples without reseeding. */
++					if (supplied > 0 && now >= 150 && abs(rel_soc - cur_soc) >= 8) {
+@@ -420 +422 @@
+-							 "Z1 OAM relaxed-OCV auto-correct: %d%% -> %d%% (zero-current %d mV)\n",
++							 "Z1 OAM relaxed-OCV auto-correct: %d%% -> %d%% (charge paused %d mV)\n",
+@@ -530,0 +533,5 @@
++	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
++		if (!adc_bat->design_uah)
++			return -ENODATA;
++		val->intval = adc_bat->design_uah;
++		return 0;
+@@ -686 +693 @@
+-				  ARRAY_SIZE(gab_chan_name) + 1,
++				  ARRAY_SIZE(gab_chan_name) + 2,
+@@ -726 +733,13 @@
+-		u32 mode;
++		struct device_node *pack;
++		u32 mode, design;
++
++		/* Pack label and OAM model Qmax are distinct quantities. */
++		pack = of_parse_phandle(pdev->dev.of_node, "monitored-battery", 0);
++		if (pack && !of_property_read_u32(pack, "charge-full-design-microamp-hours",
++						 &design) && design && design <= INT_MAX) {
++			adc_bat->design_uah = design;
++			properties[index++] = POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN;
++			dev_info(&pdev->dev, "Z1 pack design=%u uAh, OAM Qmax=%d mAh\n",
++				 design, Z1_OAM_QMAX_MAH);
++		}
++		of_node_put(pack);
+--- a/drivers/power/supply/z1_charger.c
++++ b/drivers/power/supply/z1_charger.c
+@@ -70,2 +70,2 @@
+-static bool z1_allow_2wire = true;
+-module_param_named(allow_2wire, z1_allow_2wire, bool, 0644);
++static bool z1_allow_2wire;
++module_param_named(allow_2wire, z1_allow_2wire, bool, 0444);
+@@ -217,0 +218 @@
++int z1_charger_get_relaxed_ocv_uv(u64 *seq_out);
+@@ -944 +945,3 @@
+-	if (!chg->charging && chg->session.relaxing &&
++	if (!chg->charging && chg->session.relaxing && chg->sample.valid &&
++	    !chg->sample.two_wire_fallback && !chg->disable_pending &&
++	    abs(chg->sample.isense_mv - chg->sample.batsns_mv) <= 5 &&
+@@ -1095 +1098,13 @@
+-		if (chg->sample.valid && chg->calibrated && !chg->fault_latched) {
++		/* The full charging sample is invalid while unplugged. Read
++		 * BATON1 independently, never mark the charge sample valid. */
++		if (!chg->online && !chg->stopping && !chg->charging &&
++		    !chg->disable_pending && chg->calibrated && !chg->fault_latched &&
++		    !chg->allow_2wire && !z1_charger_read_online(chg, &online) && !online) {
++			int temp = z1_ntc_decic(z1_adc_mv(chg->chan_baton));
++
++			if (temp != INT_MIN) {
++				val->intval = temp;
++				ret = 0;
++			}
++		} else if (chg->online && chg->sample.valid && chg->calibrated &&
++			   !chg->fault_latched) {
