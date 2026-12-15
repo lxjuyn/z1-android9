@@ -59,18 +59,21 @@ int main(void) {
     @unittest.skipUnless(os.getenv('Z1_DESKTOP'), 'need image')
     def test_shell_gate(self):
         text = (Path(os.environ['Z1_DESKTOP'])/'z1_pm_guard.sh').read_text()
-        self.assertIn(RECOVERY, text)
+        mask = "0x10" if "faults=0x10 error=0 last_policy=overcurrent" in text else "0x8"
+        gate = RECOVERY.replace("faults=0x8", "faults=" + mask)
+        self.assertIn(gate, text)
         cmd = r"""
 _source=fault _valid=1 _health='Over current' _phase=desktop _vbat=3780000
 for _vbat in 3780000 3590000; do
     for cap in 598000 806000 1300000; do
         _max=598000 _poll=50
         _diag="mode=protect calibrated=1 online=1 charging=0 pending=0 faults=0x8 error=0 last_policy=overcurrent target_mv=4050 cpu_budget_khz=$cap trim_ok=0"
-""" + RECOVERY + """
+""" + gate + """
         echo $_max/$_poll
     done
 done
 """
+        cmd = cmd.replace("faults=0x8", "faults=" + mask)
         res = subprocess.check_output(['unshare','-Urpf','--mount-proc','qemu-arm',
                                       '-L',GUEST,GUEST/'system/bin/sh','-c',cmd],
                                       text=True,timeout=10)

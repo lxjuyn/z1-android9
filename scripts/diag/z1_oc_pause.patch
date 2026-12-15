@@ -1,0 +1,209 @@
+--- a/drivers/power/supply/z1_charge_policy.h
++++ b/drivers/power/supply/z1_charge_policy.h
+@@ -88,6 +88,55 @@
+ 	bool valid;
+ };
+ 
++/* Only the software pause can expire. Never clear a PMIC fault. */
++#define Z1_FAULT_OC_PAUSE (1U << 4)
++
++struct z1_oc_pause {
++	bool candidate, retried;
++	u64 since, last;
++	int anchor_mv;
++};
++
++/* All three pairs must be valid. Only a disagreement on a positive
++ * excursion can qualify. A consistent or reversed trip stays stopped.
++ */
++static inline bool z1_oc_disputed(const int *bat, const int *sense)
++{
++	int k, above = 0;
++
++	for (k = 0; k < 3; k++) {
++		if (bat[k] < 3200 || bat[k] >= 4150 ||
++		    sense[k] < bat[k] || sense[k] >= 4200)
++			return false;
++		above += sense[k] - bat[k] > 140;
++	}
++	return above > 0 && above < 3;
++}
++
++/* Require continuous observations, not just elapsed suspend time.
++ * Off-state agreement is a prerequisite, not proof of a false trip.
++ */
++static inline bool z1_oc_quiet(struct z1_oc_pause *oc,
++			       const struct z1_sample *s, u64 now)
++{
++	if (!oc->candidate || oc->retried || !s->valid || !s->off_quiet ||
++	    s->two_wire_fallback || s->batsns_mv < 3400 || s->batsns_mv >= 4050 ||
++	    s->vcdt_mv < 490 || s->vcdt_mv >= 600 ||
++	    s->temp_decic <= 120 || s->temp_decic >= 350 ||
++	    s->pmic_mc <= 0 || s->pmic_mc >= 48000 ||
++	    s->cpu_mc <= 0 || s->cpu_mc >= 55000) {
++		oc->since = 0;
++		return false;
++	}
++	if (!oc->since || now - oc->last > 1000 ||
++	    s->batsns_mv - oc->anchor_mv > 20 || oc->anchor_mv - s->batsns_mv > 20) {
++		oc->since = now;
++		oc->anchor_mv = s->batsns_mv;
++	}
++	oc->last = now;
++	return now - oc->since >= 30000;
++}
++
+ static inline void z1_collect(struct z1_window *w, struct z1_sample *s,
+ 			      const int *b, const int *i, bool charging, u64 now)
+ {
+--- a/drivers/power/supply/z1_charger.c
++++ b/drivers/power/supply/z1_charger.c
+@@ -182,6 +182,7 @@
+ 	int diag_bat[3], diag_is[3];
+ 	unsigned int pair_us[3], off_checks;
+ 	bool oc_stopped;
++	struct z1_oc_pause oc;
+ 	unsigned int stable_ticks;
+ 	int stable_mv;
+ 	u64 stable_ms;
+@@ -224,7 +225,7 @@
+ 	u64 cap_until, paused_at;
+ 	bool suspended;
+ 	bool stopping;			/* remove/shutdown: never enable again */
+-	unsigned int fault_latched;	/* reset only on a successful offline read */
++	unsigned int fault_latched;	/* only OC_PAUSE permits online recovery */
+ 	int last_error;			/* latest control/status bus failure */
+ 	bool have_wdt_timestamp;
+ 	bool have_successful_feed;	/* lifetime validity, retained across disable */
+@@ -422,7 +423,7 @@
+ 	/* A stopped charger can remain faulted. Permit only the middle
+ 	 * CPU tier on independently verified battery power, never boost. */
+ 	if (online && chg->oc_stopped && chg->stable_ticks >= 9 &&
+-	    chg->decision == Z1_OVERCURRENT && chg->fault_latched == Z1_FAULT_HW_STOP &&
++	    chg->decision == Z1_OVERCURRENT && chg->fault_latched == Z1_FAULT_OC_PAUSE &&
+ 	    !chg->charging && !chg->disable_pending && !chg->last_error)
+ 		return 806000;
+ 	if (!online && !chg->fault_latched && !chg->last_error &&
+@@ -806,6 +807,13 @@
+ 	if (ret)
+ 		return ret;
+ 	chg->applied_cs_code = z1_effective_cs_code(&chg->session);
++	if (chg->oc.retried) {
++		unsigned int cs;
++
++		ret = regmap_read(map, MT6323_CHR_CON4, &cs);
++		if (ret || (cs & Z1_CHR_CON4_CS_VTH_MASK) != 15)
++			return ret ? ret : -EIO;
++	}
+ 	ret = regmap_update_bits(map, MT6323_CHR_CON10,
+ 				  Z1_CHR_CON10_PCHR_FLAG_EN,
+ 				  Z1_CHR_CON10_PCHR_FLAG_EN);
+@@ -1084,6 +1092,7 @@
+ 		if (chg->charging && z1_charger_disable(chg))
+ 			return;
+ 		chg->off_checks = 0;
++		chg->oc.since = 0;
+ 		chg->session.ir_count = chg->session.confirmed_ir = 0;
+ 		chg->session.relaxing = false;
+ 		chg->session.cc_active_ms = 0;
+@@ -1093,6 +1102,7 @@
+ 			chg->offline_since = now;
+ 		if (now - chg->offline_since >= 2000) {
+ 			chg->fault_latched = 0;
++			chg->oc = (struct z1_oc_pause){};
+ 			chg->last_error = 0;
+ 			chg->session = (struct z1_session){};
+ 			chg->decision = Z1_IDLE;
+@@ -1114,7 +1124,7 @@
+ 	/* Compare ADC offsets only after a verified stop. Never clear
+ 	 * a fault or overwrite the trip sample based on these reads. */
+ 	chg->oc_stopped = ret == -EPERM && !chg->charging && !(c0 & enables) &&
+-	    !chg->disable_pending && chg->fault_latched == Z1_FAULT_HW_STOP &&
++	    !chg->disable_pending && chg->fault_latched == Z1_FAULT_OC_PAUSE &&
+ 	    chg->decision == Z1_OVERCURRENT;
+ 	if (chg->off_checks && chg->oc_stopped) {
+ 		int bat, sense;
+@@ -1129,9 +1139,32 @@
+ 		(void)bat;
+ 		(void)sense;
+ 	}
+-	if (chg->fault_latched || chg->mode == Z1_DUMMY)
+-		goto stop;
+-	z1_charger_sample(chg);
++	if (chg->oc_stopped && chg->oc.candidate && chg->calibrated &&
++	    !chg->allow_2wire && chg->mode == Z1_PROTECT && !chg->last_error) {
++		struct z1_sample trip = chg->sample;
++
++		z1_charger_sample(chg);
++		if (!chg->sample.valid || chg->sample.batsns_mv < 2800 ||
++		    chg->sample.batsns_mv >= 4200 || chg->sample.vcdt_mv >= 630) {
++			chg->oc.candidate = false;
++			chg->fault_latched |= Z1_FAULT_HW_STOP;
++		}
++		if (!z1_oc_quiet(&chg->oc, &chg->sample, now)) {
++			chg->sample = trip;
++			goto stop;
++		}
++		/* Exact mask checked above under chg->lock. Full policy and
++		 * hardware interlocks still run before CHR_EN is set. */
++		chg->oc.retried = true;
++		chg->oc.candidate = false;
++		chg->oc_stopped = false;
++		chg->fault_latched &= ~Z1_FAULT_OC_PAUSE;
++		dev_info(chg->dev, "OC pause ended, re-evaluate at 70 mA ceiling\n");
++	} else {
++		if (chg->fault_latched || chg->mode == Z1_DUMMY)
++			goto stop;
++		z1_charger_sample(chg);
++	}
+ 	if (!chg->charging && chg->session.relaxing && chg->sample.valid &&
+ 	    !chg->sample.two_wire_fallback && chg->sample.off_quiet && !chg->disable_pending &&
+ 	    abs(chg->sample.isense_mv - chg->sample.batsns_mv) <= 5 &&
+@@ -1183,6 +1216,8 @@
+ 	 */
+ 	if (chg->session.cs_code >= 10 && chg->session.cs_code < Z1_CS_VTH_200MA)
+ 		chg->session.cs_code = Z1_CS_VTH_200MA;
++	if (chg->oc.retried)
++		chg->session.cs_code = 15; /* lowest setting until confirmed detach */
+ 	if (now < 180000) {
+ 		const struct z1_sample *s = &chg->sample;
+ 
+@@ -1204,9 +1239,16 @@
+ 		chg->fault_latched |= chg->sample.batsns_mv >= 4200 ?
+ 			Z1_FAULT_BATTERY_OV : Z1_FAULT_INPUT_OV;
+ 		goto stop;
++	case Z1_OVERCURRENT:
++		chg->oc.candidate = chg->mode == Z1_PROTECT && !chg->allow_2wire &&
++			!chg->oc.retried && chg->verified_cs == Z1_CS_VTH_200MA &&
++			chg->sample.isense_mv > chg->sample.batsns_mv &&
++			z1_oc_disputed(chg->diag_bat, chg->diag_is);
++		chg->oc.since = 0;
++		chg->fault_latched |= Z1_FAULT_OC_PAUSE;
++		goto stop;
+ 	case Z1_TIMEOUT:
+ 	case Z1_UNDERVOLTAGE:
+-	case Z1_OVERCURRENT:
+ 	case Z1_SENSOR_ERROR:
+ 		chg->fault_latched |= Z1_FAULT_HW_STOP;
+ 		goto stop;
+@@ -1569,7 +1611,7 @@
+ 	profile = &z1_profiles[chg->mode];
+ 	z1_effective_limits(&chg->session, sample, chg->mode, &target_mv, &cv_code);
+ 	length = sysfs_emit(buf,
+-		"mode=%s calibrated=%d online=%d charging=%d pending=%d faults=%#x error=%d last_policy=%s target_mv=%d cv_code=%d valid=%d batsns_mv=%d isense_mv=%d vcdt_mv=%d baton1_mv=%d bat_temp_mv=%d pmic_mc=%d cpu_mc=%d charge_ms=%llu cv_ms=%llu max_wdt_gap_ms=%llu dc_ir_mohm=%d esr_grade=%s two_wire=%d cs_code=%d cpu_budget_khz=%d ir_confirmed_mohm=%d ir_windows=%d trim_ok=%d trim_ma=%d\n",
++		"mode=%s calibrated=%d online=%d charging=%d pending=%d faults=%#x error=%d last_policy=%s target_mv=%d cv_code=%d valid=%d batsns_mv=%d isense_mv=%d vcdt_mv=%d baton1_mv=%d bat_temp_mv=%d pmic_mc=%d cpu_mc=%d charge_ms=%llu cv_ms=%llu max_wdt_gap_ms=%llu dc_ir_mohm=%d esr_grade=%s two_wire=%d cs_code=%d cpu_budget_khz=%d ir_confirmed_mohm=%d ir_windows=%d trim_ok=%d trim_ma=%d oc_candidate=%d oc_quiet_ms=%llu oc_retry_used=%d\n",
+ 		profile->name, chg->calibrated, chg->online, chg->charging,
+ 		chg->disable_pending, chg->fault_latched, chg->last_error,
+ 		reasons[chg->decision], target_mv, cv_code,
+@@ -1579,7 +1621,10 @@
+ 		chg->session.dc_ir_mohm, grades[chg->session.esr_grade],
+ 		sample->two_wire_fallback, z1_effective_cs_code(&chg->session),
+ 		chg->cpu_cap, chg->session.confirmed_ir, chg->session.ir_count,
+-		sample->quiet, sample->avg_ma);
++		sample->quiet, sample->avg_ma,
++		chg->oc.candidate && chg->fault_latched == Z1_FAULT_OC_PAUSE,
++		chg->oc.candidate && chg->fault_latched == Z1_FAULT_OC_PAUSE &&
++		chg->oc.since ? chg->oc.last - chg->oc.since : 0ULL, chg->oc.retried);
+ 	mutex_unlock(&chg->lock);
+ 	return length;
+ }
