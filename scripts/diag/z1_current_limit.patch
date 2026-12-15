@@ -1,0 +1,24 @@
+--- a/drivers/power/supply/z1_charger.c
++++ b/drivers/power/supply/z1_charger.c
+@@ -175,0 +176 @@
++	int diag_bat[3], diag_is[3];
+@@ -814,0 +816,2 @@
++	memset(chg->diag_bat, 0, sizeof(chg->diag_bat));
++	memset(chg->diag_is, 0, sizeof(chg->diag_is));
+@@ -821,0 +825,2 @@
++			chg->diag_bat[k] = bv;
++			chg->diag_is[k] = iv;
+@@ -958,0 +964,6 @@
++	/* Load steps can masquerade as a low charge current. Keep the
++	 * original startup setting until the sense path is validated.
++	 * Do not alter the fault decision, safety timers or voltage limit.
++	 */
++	if (chg->session.cs_code >= 10 && chg->session.cs_code < Z1_CS_VTH_200MA)
++		chg->session.cs_code = Z1_CS_VTH_200MA;
+@@ -1049,0 +1061,6 @@
++		if (chg->decision == Z1_OVERCURRENT)
++			dev_warn_ratelimited(chg->dev,
++				"overcurrent paired BAT/IS mV=%d/%d,%d/%d,%d/%d pending=%d\n",
++				chg->diag_bat[0], chg->diag_is[0],
++				chg->diag_bat[1], chg->diag_is[1],
++				chg->diag_bat[2], chg->diag_is[2], chg->disable_pending);

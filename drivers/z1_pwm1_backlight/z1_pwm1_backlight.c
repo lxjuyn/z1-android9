@@ -53,10 +53,10 @@ static void enable_channel(struct z1_bl *bl, bool enable)
 static unsigned int pulse_count(unsigned int high, unsigned int level)
 {
 	static const unsigned char limit[] = {
-		 12,  20,  32,  45,  57,  69,  80,  91,
-		102, 112, 122, 131, 140, 149, 157, 165,
-		173, 180, 187, 194, 201, 207, 213, 219,
-		225, 230, 235, 240, 245, 249, 253, 255,
+		 13,  23,  40,  60,  78,  94, 109, 122,
+		134, 144, 154, 163, 171, 179, 186, 193,
+		199, 205, 211, 216, 221, 226, 230, 234,
+		238, 241, 244, 247, 250, 252, 254, 255,
 	};
 	unsigned int i;
 

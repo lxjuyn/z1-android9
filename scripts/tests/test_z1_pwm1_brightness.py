@@ -126,10 +126,11 @@ int main(void) {
     assert(pulse_count(32, 0) == 0);
     /* Pie slider positions 0, 25, 50, 75, 90 and 100 percent. */
     assert(pulse_count(32, 10) == 1);
+    assert(pulse_count(32, 13) == 1);
     assert(pulse_count(32, 15) == 2);
     assert(pulse_count(32, 30) == 3);
-    assert(pulse_count(32, 75) == 7);
-    assert(pulse_count(32, 153) == 15);
+    assert(pulse_count(32, 75) == 5);
+    assert(pulse_count(32, 153) == 11);
     assert(pulse_count(32, 255) == 32);
     /* Runtime LK control=0x3f01 => STOP=31: upper data bits are ignored. */
     check_range(UINT64_C(0x020f969bffffffff), 32, UINT64_C(0xffffffff));

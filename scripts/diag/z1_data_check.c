@@ -99,7 +99,6 @@ static void show(void)
 static int repair(void)
 {
     if (access(TOOL, X_OK)) return BLOCK;
-    show();
     pid_t pid = fork();
     if (!pid) {
         execl(TOOL, TOOL, "-f", "-p", DEV, (char *)NULL);
@@ -107,8 +106,19 @@ static int repair(void)
     }
     int status, rc = BLOCK;
     if (pid > 0) {
+        // Fast journal replay should not flash the optimization page.
+        // Run fsck immediately. Only paint if the child is still running.
         pid_t got;
-        do { got = waitpid(pid, &status, 0); } while (got < 0 && errno == EINTR);
+        for (unsigned tick = 0; ; tick++) {
+            do { got = waitpid(pid, &status, WNOHANG); } while (got < 0 && errno == EINTR);
+            if (got != 0) break;
+            if (tick == 15) {
+                show();
+                do { got = waitpid(pid, &status, 0); } while (got < 0 && errno == EINTR);
+                break;
+            }
+            usleep(100000);
+        }
         if (got == pid && WIFEXITED(status)) rc = WEXITSTATUS(status);
     }
     if (screen) {
