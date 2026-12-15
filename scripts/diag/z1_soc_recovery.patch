@@ -1,0 +1,302 @@
+--- a/drivers/power/supply/z1_charger.c
++++ b/drivers/power/supply/z1_charger.c
+@@ -222,7 +222,7 @@
+ 
+ static DEFINE_SPINLOCK(z1_relaxed_lock);
+ static int z1_relaxed_ocv_uv;
+-static u64 z1_relaxed_ocv_seq;
++static u64 z1_relaxed_ocv_seq, z1_relaxed_at;
+ 
+ int z1_charger_get_relaxed_ocv_uv(u64 *seq_out);
+ int z1_charger_get_relaxed_ocv_uv(u64 *seq_out)
+@@ -232,7 +232,7 @@
+ 	u64 seq;
+ 
+ 	spin_lock_irqsave(&z1_relaxed_lock, flags);
+-	uv = z1_relaxed_ocv_uv;
++	uv = ktime_get_boottime_seconds() - z1_relaxed_at <= 20 ? z1_relaxed_ocv_uv : 0;
+ 	seq = z1_relaxed_ocv_seq;
+ 	spin_unlock_irqrestore(&z1_relaxed_lock, flags);
+ 	if (!seq || uv < 2500000 || uv > 4450000)
+@@ -384,6 +384,12 @@
+ 
+ static void z1_cpu_drop(struct z1_charger *chg)
+ {
++	unsigned long flags;
++
++	spin_lock_irqsave(&z1_relaxed_lock, flags);
++	z1_relaxed_ocv_uv = 0;
++	spin_unlock_irqrestore(&z1_relaxed_lock, flags);
++	chg->last_ocv_uv = 0;
+ 	chg->paused_mv = 0;
+ 	chg->cap_until = ktime_get_boottime_seconds() + 9;
+ 	z1_cpu_cap(chg, 598000);
+@@ -1038,6 +1044,7 @@
+ 		chg->paused_at = ktime_get_boottime_seconds();
+ 		spin_lock_irqsave(&z1_relaxed_lock, flags);
+ 		z1_relaxed_ocv_uv = chg->sample.batsns_mv * 1000;
++		z1_relaxed_at = chg->paused_at;
+ 		z1_relaxed_ocv_seq++;
+ 		spin_unlock_irqrestore(&z1_relaxed_lock, flags);
+ 	}
+@@ -1434,6 +1441,20 @@
+ };
+ ATTRIBUTE_GROUPS(z1);
+ 
++/* Live status after LK handoff, not a latched reset reason. No writes. */
++static void z1_boot_rails(struct z1_charger *chg)
++{
++	unsigned int pg = 0, oc0 = 0, oc1 = 0, cs = 0;
++	int a, b, c, d;
++
++	a = regmap_read(chg->regmap, MT6323_PGSTATUS, &pg);
++	b = regmap_read(chg->regmap, MT6323_OCSTATUS0, &oc0);
++	c = regmap_read(chg->regmap, MT6323_OCSTATUS1, &oc1);
++	d = regmap_read(chg->regmap, MT6323_CHRSTATUS, &cs);
++	dev_info(chg->dev, "[z1rails] post-handoff pg=%04x oc=%04x/%04x chr=%04x rc=%d,%d,%d,%d\n",
++		 pg, oc0, oc1, cs, a, b, c, d);
++}
++
+ static int z1_charger_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -1459,6 +1480,7 @@
+ 	ret = regmap_read(chg->regmap, MT6323_CHR_CON0, &dump0);
+ 	chg->online = !ret && (dump0 & BIT(Z1_CHR_CON0_RGS_CHRDET_SHIFT));
+ 	z1_charger_probe_handoff(chg, ret, dump0);
++	z1_boot_rails(chg);
+ 	mode = z1_parse_mode(z1_boot_mode);
+ 	if (of_property_read_bool(of_chosen, "z1,dummy-supply") || mode < 0)
+ 		mode = Z1_DUMMY;
+--- a/drivers/power/supply/generic-adc-battery.c
++++ b/drivers/power/supply/generic-adc-battery.c
+@@ -27,6 +27,7 @@
+ #include "z1_battery_profile.h"
+ #include "z1_battery_seed.h"
+ #include "z1_battery_ui.h"
++#include "z1_soc_recovery.h"
+ 
+ #define JITTER_DEFAULT 10 /* hope 10ms is enough */
+ #define Z1_OAM_START_SAMPLES	5
+@@ -89,6 +90,7 @@
+ 	struct z1_battery_ui ui;
+ 	u64 oam_sample_s;
+ 	u64 last_relaxed_seq;
++	struct z1_soc_check check;
+ 	/* Diagnostic state owned only by oam_work; not a new capacity policy. */
+ 	u64 oam_last_success_s;
+ 	u64 oam_last_error_report_s;
+@@ -314,6 +316,9 @@
+ 	ocv_soc = 100 - z1_oam_by_voltage(profile, initial_mv, false);
+ 	seed_soc = z1_battery_seed_soc(ocv_soc, rtc_soc, batsns_mv, supplied > 0,
+ 				    ocv_mv, adc_bat->boot_mode);
++	if (!supplied && z1_battery_rtc_valid(rtc_soc) && seed_soc == rtc_soc &&
++	    ocv_mv >= 3630 && ocv_mv <= 4200 && abs(ocv_soc - rtc_soc) >= 20)
++		adc_bat->check.boot_mv = ocv_mv;
+ 	adc_bat->seed_reliable = ocv_mv >= 0 ||
+ 		(z1_battery_rtc_valid(rtc_soc) && seed_soc == rtc_soc);
+ 	if (!z1_oam_init_soc(&adc_bat->oam, profile, initial_mv, seed_soc))
+@@ -372,8 +377,10 @@
+ 	if (READ_ONCE(adc_bat->stopping))
+ 		return;
+ 	adc_bat->oam_sample_s = now;
+-	if (initialized && elapsed > Z1_OAM_MAX_ELAPSED_S)
++	if (initialized && elapsed > Z1_OAM_MAX_ELAPSED_S) {
+ 		z1_battery_ui_sample_failed(&adc_bat->ui);
++		adc_bat->check = (struct z1_soc_check){};
++	}
+ 	if (!initialized) {
+ 		ret = gab_z1_oam_start(adc_bat, &mv, &supplied);
+ 	} else {
+@@ -401,27 +408,45 @@
+ 				}
+ 			}
+ 			z1_oam_update(&adc_bat->oam, &z1_oam_stock_profile, oam_mv, elapsed);
+-			{
+-				u64 rel_seq = 0;
+-				int rel_uv = z1_charger_get_relaxed_ocv_uv(&rel_seq);
+-
+-				if (rel_uv >= 3200000 && rel_uv <= 4200000 &&
+-				    rel_seq != adc_bat->last_relaxed_seq) {
+-					int rel_mv = rel_uv / 1000;
+-					int rel_soc = 100 - z1_oam_by_voltage(
+-						&z1_oam_stock_profile, rel_mv, false);
+-					int cur_soc = 100 - adc_bat->oam.d5;
+-
+-					adc_bat->last_relaxed_seq = rel_seq;
+-					/* Consume stale or early samples without reseeding. */
+-					if (supplied > 0 && now >= 150 && abs(rel_soc - cur_soc) >= 8) {
+-						z1_oam_init_soc(&adc_bat->oam,
+-								&z1_oam_stock_profile,
+-								rel_mv, rel_soc);
++			if (supplied)
++				adc_bat->check.boot_mv = 0;
++			if (elapsed < 8 || elapsed > 15 || now > 180)
++				adc_bat->check.count = 0;
++			if (now <= 180 && !supplied && elapsed >= 8 && elapsed <= 15 &&
++			    !adc_bat->ui.low_confirmed && !adc_bat->ui.recovery_limited) {
++				int ref = z1_check_offline(&adc_bat->check, mv,
++							   adc_bat->ui.capacity);
++
++				if (ref) {
++					int soc = 100 - z1_oam_by_voltage(&z1_oam_stock_profile,
++									 ref, false);
++
++					adc_bat->check.smoothing = z1_oam_init_soc(&adc_bat->oam,
++								&z1_oam_stock_profile, ref, soc);
++					dev_info(&adc_bat->psy->dev,
++						 "[z1soc] offline UI=%d target=%d low=%d high=%d\n",
++						 adc_bat->ui.capacity, soc, adc_bat->check.lo,
++						 adc_bat->check.hi);
++				}
++			}
++			if (supplied && now >= 150) {
++				u64 seq = 0;
++				int uv = z1_charger_get_relaxed_ocv_uv(&seq);
++
++				if (uv >= 3600000 && uv <= 4200000 &&
++				    seq != adc_bat->last_relaxed_seq) {
++					int ref = uv / 1000;
++					int soc = 100 - z1_oam_by_voltage(&z1_oam_stock_profile,
++									 ref, false);
++
++					adc_bat->last_relaxed_seq = seq;
++					if (abs(soc - adc_bat->ui.capacity) >= 8 &&
++					    !adc_bat->ui.low_confirmed && !adc_bat->ui.recovery_limited) {
++						adc_bat->check.smoothing = z1_oam_init_soc(&adc_bat->oam,
++								&z1_oam_stock_profile, ref, soc);
+ 						dev_info(&adc_bat->psy->dev,
+-							 "Z1 OAM relaxed-OCV auto-correct: %d%% -> %d%% (charge paused %d mV)\n",
+-							 cur_soc, rel_soc, rel_mv);
+-						gab_z1_save_rtc_soc(adc_bat, rel_soc, true);
++							 "[z1soc] paused UI=%d target=%d mv=%d\n",
++							 adc_bat->ui.capacity, soc, ref);
+ 					}
+ 				}
+ 			}
+@@ -433,6 +458,7 @@
+ 	if (ret) {
+ 		adc_bat->good_samples = 0;
+ 		z1_battery_ui_sample_failed(&adc_bat->ui);
++		adc_bat->check = (struct z1_soc_check){};
+ 	} else {
+ 		if (adc_bat->good_samples < 3)
+ 			adc_bat->good_samples++;
+@@ -440,7 +466,7 @@
+ 			bool was_low = adc_bat->ui.low_confirmed;
+ 			bool was_zero = adc_bat->ui.zero_confirmed;
+ 
+-			capacity = z1_battery_ui_update(&adc_bat->ui,
++			capacity = z1_step_soc(&adc_bat->check, &adc_bat->ui,
+ 						       100 - adc_bat->oam.d5, mv,
+ 						       supplied > 0);
+ 			if (was_low != adc_bat->ui.low_confirmed ||
+@@ -866,6 +892,7 @@
+ 	if (adc_bat->use_oam) {
+ 		cancel_delayed_work_sync(&adc_bat->oam_work);
+ 		z1_battery_ui_sample_failed(&adc_bat->ui);
++		adc_bat->check = (struct z1_soc_check){};
+ 	}
+ 	cancel_delayed_work_sync(&adc_bat->bat_work);
+ 	WRITE_ONCE(adc_bat->status, POWER_SUPPLY_STATUS_UNKNOWN);
+--- /dev/null
++++ b/drivers/power/supply/z1_soc_recovery.h
+@@ -0,0 +1,83 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef Z1_SOC_RECOVERY_H
++#define Z1_SOC_RECOVERY_H
++
++#include "z1_battery_profile.h"
++#include "z1_battery_ui.h"
++
++struct z1_soc_check {
++	int boot_mv, lo, hi, count;
++	bool smoothing;
++};
++
++/* A boot latch can be stale. Use it only to corroborate a persistent
++ * discrepancy, and use the lower voltage for upward corrections. A downward
++ * correction needs a close match to the boot latch to reject load sag.
++ */
++static inline int z1_check_offline(struct z1_soc_check *c, int mv, int ui)
++{
++	int ref;
++
++	if (!c->boot_mv || mv < 3630 || mv > 4200 ||
++	    mv > c->boot_mv + 60 || mv < c->boot_mv - 200) {
++		c->count = 0;
++		return 0;
++	}
++	if (!c->count || mv < c->hi - 50 || mv > c->lo + 50) {
++		c->lo = c->hi = mv;
++		c->count = 1;
++		return 0;
++	}
++	if (mv < c->lo)
++		c->lo = mv;
++	if (mv > c->hi)
++		c->hi = mv;
++	if (++c->count < 4)
++		return 0;
++	ref = c->boot_mv < c->lo ? c->boot_mv : c->lo;
++	c->count = 0;
++	if (100 - z1_oam_by_voltage(&z1_oam_stock_profile, ref, false) < ui + 8) {
++		if (c->lo < c->boot_mv - 60 ||
++		    100 - z1_oam_by_voltage(&z1_oam_stock_profile, c->boot_mv, false) > ui - 20)
++			return 0;
++		ref = c->boot_mv;
++	}
++	c->boot_mv = 0;
++	return ref;
++}
++
++/* Only a validated reseed may override the directional UI lock. A weak
++ * terminal reading always wins. RTC receives the displayed step, not target.
++ */
++static inline int z1_step_soc(struct z1_soc_check *c, struct z1_battery_ui *ui,
++			      int raw, int mv, bool online)
++{
++	int next, delta;
++
++	/* A sweep error or suspend may interrupt a previous ramp. */
++	if (!c->smoothing) {
++		if (ui->initialized && online && raw > ui->capacity)
++			raw = mv < 3600 ? ui->capacity :
++				(raw > ui->capacity + 2 ? ui->capacity + 2 : raw);
++		return z1_battery_ui_update(ui, raw, mv, online);
++	}
++	if (mv < 3600 || ui->low_confirmed || ui->recovery_limited) {
++		c->smoothing = false;
++		if (raw > ui->capacity && mv < 3600)
++			raw = ui->capacity;
++		return z1_battery_ui_update(ui, raw, mv, online);
++	}
++	if (!online && raw > ui->capacity) {
++		int bound = 100 - z1_oam_by_voltage(&z1_oam_stock_profile, mv, false);
++
++		if (bound < raw)
++			raw = bound > ui->capacity ? bound : ui->capacity;
++	}
++	delta = raw - ui->capacity;
++	next = ui->capacity + (delta > 2 ? 2 : delta < -2 ? -2 : delta);
++	c->smoothing = next != raw;
++	ui->capacity = next;
++	ui->down_sweeps = 0;
++	return z1_battery_ui_update(ui, next, mv, online);
++}
++#endif
+--- a/fs/pstore/ram.c
++++ b/fs/pstore/ram.c
+@@ -740,9 +740,10 @@
+ 			line[used++] = c >= 32 && c <= 126 ? c : '.';
+ 		if (c == '\n' || i + 1 == n) {
+ 			line[used] = 0;
+-			if (used && !strstr(line, "[z1prev]"))
+-			lines++;
++			if (used && !strstr(line, "[z1prev]")) {
++				lines++;
+ 				pr_info("[z1prev] %s\n", line);
++			}
+ 			used = 0;
+ 		}
+ 	}

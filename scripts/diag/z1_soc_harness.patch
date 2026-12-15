@@ -1,0 +1,11 @@
+--- a/test_z1_charger_faults.py
++++ b/test_z1_charger_faults.py
+@@ -192,7 +192,7 @@
+ #define spin_lock_irqsave(l,f) ((f)=0)
+ #define spin_unlock_irqrestore(l,f) ((void)(f))
+ static int z1_relaxed_ocv_uv;
+-static u64 z1_relaxed_ocv_seq;
++static u64 z1_relaxed_ocv_seq, z1_relaxed_at;
+ static u64 ktime_get_boottime_ns(void)
+ {
+ 	return mock_time_ms * NSEC_PER_MSEC;
