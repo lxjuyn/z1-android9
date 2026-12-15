@@ -1,0 +1,214 @@
+--- a/drivers/iio/inkern.c
++++ b/drivers/iio/inkern.c
+@@ -722,16 +722,10 @@
+ }
+ EXPORT_SYMBOL_GPL(iio_read_channel_offset);
+ 
+-int iio_read_channel_processed_scale(struct iio_channel *chan, int *val,
+-				     unsigned int scale)
++static int iio_processed_locked(struct iio_channel *chan, int *val, unsigned int scale)
+ {
+-	struct iio_dev_opaque *iio_dev_opaque = to_iio_dev_opaque(chan->indio_dev);
+ 	int ret, pval, pval2;
+ 
+-	guard(mutex)(&iio_dev_opaque->info_exist_lock);
+-	if (!chan->indio_dev->info)
+-		return -ENODEV;
+-
+ 	if (iio_channel_has_info(chan->channel, IIO_CHAN_INFO_PROCESSED)) {
+ 		ret = iio_channel_read(chan, &pval, &pval2,
+ 				       IIO_CHAN_INFO_PROCESSED);
+@@ -748,8 +742,37 @@
+ 							     scale);
+ 	}
+ }
++int iio_read_channel_processed_scale(struct iio_channel *chan, int *val,
++				     unsigned int scale)
++{
++	struct iio_dev_opaque *iio_dev_opaque = to_iio_dev_opaque(chan->indio_dev);
++
++	guard(mutex)(&iio_dev_opaque->info_exist_lock);
++	if (!chan->indio_dev->info)
++		return -ENODEV;
++
++	return iio_processed_locked(chan, val, scale);
++}
+ EXPORT_SYMBOL_GPL(iio_read_channel_processed_scale);
+ 
++/* Two sequential conversions under one IIO consumer lock. This prevents
++ * unrelated kernel consumers from taking a conversion between the two.
++ * No promise of simultaneous hardware sampling. */
++int iio_read_channel_processed_pair(struct iio_channel *a, struct iio_channel *b,
++				    int *first, int *second)
++{
++	int ret;
++
++	if (a->indio_dev != b->indio_dev)
++		return -EINVAL;
++	guard(mutex)(&to_iio_dev_opaque(a->indio_dev)->info_exist_lock);
++	if (!a->indio_dev->info)
++		return -ENODEV;
++	ret = iio_processed_locked(a, first, 1);
++	return ret ? ret : iio_processed_locked(b, second, 1);
++}
++EXPORT_SYMBOL_GPL(iio_read_channel_processed_pair);
++
+ int iio_read_channel_processed(struct iio_channel *chan, int *val)
+ {
+ 	/* This is just a special case with scale factor 1 */
+--- a/include/linux/iio/consumer.h
++++ b/include/linux/iio/consumer.h
+@@ -237,6 +237,8 @@
+  * do the appropriate transformation.
+  */
+ int iio_read_channel_processed(struct iio_channel *chan, int *val);
++int iio_read_channel_processed_pair(struct iio_channel *a, struct iio_channel *b,
++				    int *first, int *second);
+ 
+ /**
+  * iio_read_channel_processed_scale() - read and scale a processed value
+--- a/drivers/power/supply/z1_charger.c
++++ b/drivers/power/supply/z1_charger.c
+@@ -177,6 +177,10 @@
+ 	int diag_min_mv;
+ 	int diag_bat[3], diag_is[3];
+ 	unsigned int pair_us[3], off_checks;
++	bool oc_stopped;
++	unsigned int stable_ticks;
++	int stable_mv;
++	u64 stable_ms;
+ 	struct device *dev;
+ 	struct regmap *regmap;
+ 	struct power_supply *psy;
+@@ -394,6 +398,7 @@
+ 	chg->last_ocv_uv = 0;
+ 	chg->window.n = chg->window.pos = 0;
+ 	chg->paused_mv = 0;
++	chg->stable_ticks = 0;
+ 	chg->cap_until = ktime_get_boottime_seconds() + 9;
+ 	z1_cpu_cap(chg, 598000);
+ }
+@@ -402,6 +407,15 @@
+ {
+ 	const struct z1_sample *s = &chg->sample;
+ 
++	/* A stopped charger can remain faulted. Permit only the middle
++	 * CPU tier on independently verified battery power, never boost. */
++	if (online && chg->oc_stopped && chg->stable_ticks >= 9 &&
++	    chg->decision == Z1_OVERCURRENT && chg->fault_latched == Z1_FAULT_HW_STOP &&
++	    !chg->charging && !chg->disable_pending && !chg->last_error)
++		return 806000;
++	if (!online && !chg->fault_latched && !chg->last_error &&
++	    !chg->charging && !chg->disable_pending && chg->stable_ticks >= 3)
++		return chg->stable_ticks >= 5 ? 1001000 : 806000;
+ 	if (now < chg->cap_until || chg->fault_latched ||
+ 	    chg->disable_pending || chg->last_error)
+ 		return 598000;
+@@ -421,6 +435,9 @@
+ 	return 1300000;
+ }
+ 
++static int z1_adc_mv(struct iio_channel *channel);
++static int z1_zone_mc(const char *name);
++
+ static bool z1_charger_update(struct z1_charger *chg)
+ {
+ 	bool was_charging = chg->charging;
+@@ -451,7 +468,41 @@
+ 	 * detection update (500 ms poll or CHRDET IRQ). */
+ 	if (!online && chg->online)
+ 		z1_cpu_drop(chg);
++	chg->oc_stopped = false;
+ 	z1_charger_apply(chg, online);
++
++	/* Use fresh terminal and temperature readings, never the latched
++	 * fault snapshot. Allow an early recovery only during the existing
++	 * unplug hold or after an electrically verified charger stop. */
++	if (!chg->charging && !chg->disable_pending && !chg->last_error &&
++	    chg->calibrated && !chg->allow_2wire &&
++	    ((online && chg->oc_stopped) ||
++	     (!online && !chg->fault_latched && chg->cap_until &&
++	      div_u64(ktime_get_boottime_ns(), NSEC_PER_MSEC) >= chg->offline_since + 450 &&
++	      ktime_get_boottime_seconds() < chg->cap_until + 6))) {
++		u64 ms = div_u64(ktime_get_boottime_ns(), NSEC_PER_MSEC);
++		int mv = z1_adc_mv(chg->chan_batsns);
++		int ntc = z1_ntc_decic(z1_adc_mv(chg->chan_baton));
++		int pmic = z1_zone_mc("pmic-vts-thermal");
++		int cpu = z1_zone_mc("cpu-thermal");
++
++		if (mv < (online ? 3670 : 3800) || mv >= 4150 ||
++		    ntc <= 120 || ntc >= 350 || pmic <= 0 || pmic >= 48000 ||
++		    cpu <= 0 || cpu >= 55000) {
++			chg->stable_ticks = 0;
++		} else if (!chg->stable_ticks || ms - chg->stable_ms > 1100 ||
++			   abs(mv - chg->stable_mv) > 60) {
++			chg->stable_ticks = 1;
++			chg->stable_mv = mv;
++			chg->stable_ms = ms;
++		} else if (ms - chg->stable_ms >= 450) {
++			if (chg->stable_ticks < 9)
++				chg->stable_ticks++;
++			chg->stable_ms = ms;
++		}
++	} else {
++		chg->stable_ticks = 0;
++	}
+ 	z1_cpu_cap(chg, z1_cpu_budget(chg, online, ktime_get_boottime_seconds()));
+ 
+ 	if (online != chg->online) {
+@@ -908,8 +959,12 @@
+ 
+ 		for (k = 0; k < 3; k++) {
+ 			u64 start_ns = ktime_get_boottime_ns();
+-			int bv = z1_adc_mv(chg->chan_batsns);
+-			int iv = z1_adc_mv(chg->chan_isense);
++			int bv, iv;
++
++			if (iio_read_channel_processed_pair(chg->chan_batsns,
++							    chg->chan_isense, &bv, &iv) ||
++			    bv < 0 || bv > 7200 || iv < 0 || iv > 7200)
++				bv = iv = -ENODATA;
+ 
+ 			chg->pair_us[k] = div_u64(ktime_get_boottime_ns() - start_ns, 1000);
+ 			chg->diag_bat[k] = bv;
+@@ -1045,9 +1100,10 @@
+ 		chg->fault_latched |= Z1_FAULT_HW_STOP;
+ 	/* Compare ADC offsets only after a verified stop. Never clear
+ 	 * a fault or overwrite the trip sample based on these reads. */
+-	if (chg->off_checks && ret == -EPERM && !chg->charging && !(c0 & enables) &&
++	chg->oc_stopped = ret == -EPERM && !chg->charging && !(c0 & enables) &&
+ 	    !chg->disable_pending && chg->fault_latched == Z1_FAULT_HW_STOP &&
+-	    chg->decision == Z1_OVERCURRENT) {
++	    chg->decision == Z1_OVERCURRENT;
++	if (chg->off_checks && chg->oc_stopped) {
+ 		int bat = z1_adc_mv(chg->chan_batsns);
+ 		int sense = z1_adc_mv(chg->chan_isense);
+ 
+@@ -1070,6 +1126,14 @@
+ 		/* Paused terminal sample, not a measurement of total cell current. */
+ 		chg->paused_mv = chg->sample.batsns_mv;
+ 		chg->paused_at = ktime_get_boottime_seconds();
++		if (chg->session.quiet_on && chg->session.esr_grade == Z1_ESR_GOOD &&
++		    chg->paused_mv >= 3800 && chg->paused_mv < 4150 &&
++		    chg->session.relax_on_mv >= chg->paused_mv &&
++		    chg->session.relax_on_mv - chg->paused_mv <= 100 &&
++		    chg->sample.temp_decic > 120 && chg->sample.temp_decic < 350 &&
++		    chg->sample.pmic_mc > 0 && chg->sample.pmic_mc < 48000 &&
++		    chg->sample.cpu_mc > 0 && chg->sample.cpu_mc < 55000)
++			chg->cap_until = chg->paused_at;
+ 		spin_lock_irqsave(&z1_relaxed_lock, flags);
+ 		z1_relaxed_ocv_uv = chg->sample.batsns_mv * 1000;
+ 		z1_relaxed_at = chg->paused_at;
+--- a/drivers/power/supply/generic-adc-battery.c
++++ b/drivers/power/supply/generic-adc-battery.c
+@@ -568,6 +568,10 @@
+ 		if (!adc_bat->use_oam)
+ 			return -EINVAL;
+ 		val->intval = READ_ONCE(adc_bat->health);
++		/* Pie healthd lacks the Over current string. Report a failure
++		 * here; usb/health and charge_diag retain the precise cause. */
++		if (val->intval == POWER_SUPPLY_HEALTH_OVERCURRENT)
++			val->intval = POWER_SUPPLY_HEALTH_UNSPEC_FAILURE;
+ 		return 0;
+ 	case POWER_SUPPLY_PROP_PRESENT:
+ 		val->intval = !adc_bat->use_oam ||

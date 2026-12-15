@@ -1,0 +1,16 @@
+--- a/test_z1_charger_faults.py
++++ b/test_z1_charger_faults.py
+@@ -492,6 +492,13 @@
+ 	return channel->error;
+ }
+ 
++static int iio_read_channel_processed_pair(struct iio_channel *a, struct iio_channel *b,
++					   int *av, int *bv)
++{
++	int ret = iio_read_channel_processed(a, av);
++	return ret ? ret : iio_read_channel_processed(b, bv);
++}
++
+ #define IS_ERR(ptr) ((ptr) == NULL)
+ static struct thermal_zone_device *thermal_zone_get_zone_by_name(const char *name)
+ {
