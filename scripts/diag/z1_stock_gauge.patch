@@ -1,0 +1,592 @@
+--- a/drivers/power/supply/z1_charger.c
++++ b/drivers/power/supply/z1_charger.c
+@@ -185,6 +185,7 @@
+ 	struct iio_channel *chan_baton;
+ 	struct iio_channel *chan_bat_temp;
+ 	struct z1_sample sample;
++	struct z1_window window;
+ 	struct z1_session session;
+ 	int last_ocv_uv;
+ 	int applied_cs_code;
+@@ -390,6 +391,7 @@
+ 	z1_relaxed_ocv_uv = 0;
+ 	spin_unlock_irqrestore(&z1_relaxed_lock, flags);
+ 	chg->last_ocv_uv = 0;
++	chg->window.n = chg->window.pos = 0;
+ 	chg->paused_mv = 0;
+ 	chg->cap_until = ktime_get_boottime_seconds() + 9;
+ 	z1_cpu_cap(chg, 598000);
+@@ -958,19 +960,22 @@
+ 	sample->valid = sample->batsns_mv > 0 && sample->isense_mv > 0 &&
+ 		sample->vcdt_mv > 0 && sample->temp_decic != INT_MIN &&
+ 		sample->pmic_mc != INT_MIN && sample->cpu_mc != INT_MIN;
+-	if (sample->batsns_mv >= 2500 && sample->batsns_mv <= 4450) {
++	z1_collect(&chg->window, sample, chg->diag_bat, chg->diag_is,
++		   chg->charging, div_u64(ktime_get_boottime_ns(), NSEC_PER_MSEC));
++	if (sample->valid && sample->batsns_mv >= 2500 && sample->batsns_mv <= 4450) {
+ 		if (!chg->charging) {
+ 			chg->last_ocv_uv = sample->batsns_mv * 1000;
+ 		} else if (sample->isense_mv >= 2500) {
+-			int i_ma = (sample->isense_mv - sample->batsns_mv) * 5;
+-			int r_mohm = chg->session.dc_ir_mohm ? chg->session.dc_ir_mohm : 250;
++			int i_ma = sample->quiet ? sample->avg_ma :
++				(sample->isense_mv - sample->batsns_mv) * 5;
++			int r_mohm = chg->session.confirmed_ir ? chg->session.confirmed_ir : 250;
+ 			int ocv_mv;
+ 
+ 			if (r_mohm < 150)
+ 				r_mohm = 150;
+ 			if (r_mohm > 1200)
+ 				r_mohm = 1200;
+-			ocv_mv = sample->batsns_mv -
++			ocv_mv = (sample->quiet ? sample->avg_mv : sample->batsns_mv) -
+ 				(i_ma > 0 ? (i_ma * r_mohm) / 1000 : 0);
+ 			if (ocv_mv >= 2500 && ocv_mv <= 4450) {
+ 				int ocv_uv = ocv_mv * 1000;
+@@ -1007,6 +1012,11 @@
+ 	if (!online) {
+ 		if (chg->charging && z1_charger_disable(chg))
+ 			return;
++		chg->session.ir_count = chg->session.confirmed_ir = 0;
++		chg->session.relaxing = false;
++		chg->session.cc_active_ms = 0;
++		if (chg->session.esr_grade == Z1_ESR_GOOD)
++			chg->session.esr_grade = Z1_ESR_UNKNOWN;
+ 		if (!chg->offline_since)
+ 			chg->offline_since = now;
+ 		if (now - chg->offline_since >= 2000) {
+@@ -1033,9 +1043,9 @@
+ 		goto stop;
+ 	z1_charger_sample(chg);
+ 	if (!chg->charging && chg->session.relaxing && chg->sample.valid &&
+-	    !chg->sample.two_wire_fallback && !chg->disable_pending &&
++	    !chg->sample.two_wire_fallback && chg->sample.off_quiet && !chg->disable_pending &&
+ 	    abs(chg->sample.isense_mv - chg->sample.batsns_mv) <= 5 &&
+-	    now - chg->session.relax_start >= 1000 &&
++	    now - chg->session.relax_start >= 1000 && now - chg->session.relax_start <= 2000 &&
+ 	    chg->sample.batsns_mv >= 3200 && chg->sample.batsns_mv <= 4200) {
+ 		unsigned long flags;
+ 
+@@ -1419,7 +1429,7 @@
+ 	profile = &z1_profiles[chg->mode];
+ 	z1_effective_limits(&chg->session, sample, chg->mode, &target_mv, &cv_code);
+ 	length = sysfs_emit(buf,
+-		"mode=%s calibrated=%d online=%d charging=%d pending=%d faults=%#x error=%d last_policy=%s target_mv=%d cv_code=%d valid=%d batsns_mv=%d isense_mv=%d vcdt_mv=%d baton1_mv=%d bat_temp_mv=%d pmic_mc=%d cpu_mc=%d charge_ms=%llu cv_ms=%llu max_wdt_gap_ms=%llu dc_ir_mohm=%d esr_grade=%s two_wire=%d cs_code=%d cpu_budget_khz=%d\n",
++		"mode=%s calibrated=%d online=%d charging=%d pending=%d faults=%#x error=%d last_policy=%s target_mv=%d cv_code=%d valid=%d batsns_mv=%d isense_mv=%d vcdt_mv=%d baton1_mv=%d bat_temp_mv=%d pmic_mc=%d cpu_mc=%d charge_ms=%llu cv_ms=%llu max_wdt_gap_ms=%llu dc_ir_mohm=%d esr_grade=%s two_wire=%d cs_code=%d cpu_budget_khz=%d ir_confirmed_mohm=%d ir_windows=%d trim_ok=%d trim_ma=%d\n",
+ 		profile->name, chg->calibrated, chg->online, chg->charging,
+ 		chg->disable_pending, chg->fault_latched, chg->last_error,
+ 		reasons[chg->decision], target_mv, cv_code,
+@@ -1428,7 +1438,8 @@
+ 		chg->session.charge_ms, chg->session.cv_ms, chg->max_wdt_gap_ms,
+ 		chg->session.dc_ir_mohm, grades[chg->session.esr_grade],
+ 		sample->two_wire_fallback, z1_effective_cs_code(&chg->session),
+-		chg->cpu_cap);
++		chg->cpu_cap, chg->session.confirmed_ir, chg->session.ir_count,
++		sample->quiet, sample->avg_ma);
+ 	mutex_unlock(&chg->lock);
+ 	return length;
+ }
+--- a/drivers/power/supply/generic-adc-battery.c
++++ b/drivers/power/supply/generic-adc-battery.c
+@@ -91,6 +91,10 @@
+ 	u64 oam_sample_s;
+ 	u64 last_relaxed_seq;
+ 	struct z1_soc_check check;
++	struct z1_sleep_gauge sleep_gauge;
++	u64 suspend_s;
++	unsigned int asleep_s;
++	int spread_mv;
+ 	/* Diagnostic state owned only by oam_work; not a new capacity policy. */
+ 	u64 oam_last_success_s;
+ 	u64 oam_last_error_report_s;
+@@ -192,7 +196,7 @@
+ 
+ static int gab_z1_sample_vbat(struct gab *adc_bat, int count, int *mv)
+ {
+-	int sum = 0;
++	int sum = 0, lo = 4450, hi = 2500;
+ 	int i, ret, sample;
+ 
+ 	for (i = 0; i < count; i++) {
+@@ -202,9 +206,11 @@
+ 			return ret;
+ 		if (sample < 2500 || sample > 4450)
+ 			return -ERANGE;
++		lo = min(lo, sample);
++		hi = max(hi, sample);
+ 		sum += sample;
+ 	}
+-
++	adc_bat->spread_mv = hi - lo;
+ 	*mv = sum / count;
+ 	return 0;
+ }
+@@ -277,6 +283,7 @@
+ {
+ 	const struct z1_oam_profile *profile = &z1_oam_stock_profile;
+ 	const char *source = "boot-ocv";
++	bool agreed;
+ 	int batsns_mv, boot_mv = 0, initial_mv, ocv_mv, ocv_soc, seed_soc;
+ 	int rtc_soc;
+ 	int supplied, ret;
+@@ -291,13 +298,17 @@
+ 
+ 	ret = iio_read_channel_processed(adc_bat->boot_ocv, &boot_mv);
+ 	ocv_mv = ret < 0 ? -1 : z1_battery_boot_ocv_mv(boot_mv, supplied > 0);
+-	if (ocv_mv < 0) {
+-		/* Invalid/stale hardware data must not block RTC recovery. */
+-		initial_mv = batsns_mv;
+-		source = "batsns";
+-	} else {
++	adc_bat->sleep_gauge.last_latch = ret < 0 ? 0 : boot_mv;
++	ocv_soc = 100 - z1_oam_by_voltage(profile, batsns_mv, false);
++	agreed = adc_bat->spread_mv <= 40 &&
++		z1_seed_agrees(ocv_mv, batsns_mv,
++			   100 - z1_oam_by_voltage(profile, ocv_mv, false), ocv_soc);
++	if (agreed) {
+ 		initial_mv = ocv_mv;
+ 		source = supplied ? "boot-ocv-corrected" : "boot-ocv";
++	} else {
++		initial_mv = batsns_mv;
++		source = "batsns";
+ 	}
+ 
+ 	rtc_soc = gab_z1_read_rtc_soc(adc_bat);
+@@ -305,22 +316,15 @@
+ 		dev_warn_ratelimited(&adc_bat->psy->dev,
+ 				     "Z1 RTC battery state unavailable: %d\n", rtc_soc);
+ 	adc_bat->rtc_soc = rtc_soc;
+-	if (supplied > 0 && !z1_battery_rtc_valid(rtc_soc) &&
+-	    initial_mv > batsns_mv) {
+-		int uninflated = batsns_mv > 3160 ? batsns_mv - 60 : batsns_mv;
+-
+-		initial_mv = uninflated;
+-		ocv_mv = uninflated;
+-		source = "batsns-uninflated";
+-	}
+ 	ocv_soc = 100 - z1_oam_by_voltage(profile, initial_mv, false);
+ 	seed_soc = z1_battery_seed_soc(ocv_soc, rtc_soc, batsns_mv, supplied > 0,
+-				    ocv_mv, adc_bat->boot_mode);
+-	if (!supplied && z1_battery_rtc_valid(rtc_soc) && seed_soc == rtc_soc &&
+-	    ocv_mv >= 3630 && ocv_mv <= 4200 && abs(ocv_soc - rtc_soc) >= 20)
++				    agreed ? ocv_mv : -1, adc_bat->boot_mode);
++	if (!supplied && ocv_mv >= 3630 && ocv_mv <= 4200 &&
++	    abs(100 - z1_oam_by_voltage(profile, ocv_mv, false) - seed_soc) >= 20)
+ 		adc_bat->check.boot_mv = ocv_mv;
+-	adc_bat->seed_reliable = ocv_mv >= 0 ||
+-		(z1_battery_rtc_valid(rtc_soc) && seed_soc == rtc_soc);
++	adc_bat->seed_reliable = adc_bat->spread_mv <= 40 &&
++		((agreed && !supplied) ||
++		 (z1_battery_rtc_valid(rtc_soc) && seed_soc == rtc_soc));
+ 	if (!z1_oam_init_soc(&adc_bat->oam, profile, initial_mv, seed_soc))
+ 		return -EINVAL;
+ 
+@@ -365,6 +369,29 @@
+ 	adc_bat->oam_has_sample = true;
+ }
+ 
++static void gab_reconcile_sleep(struct gab *bat, int mv, bool online)
++{
++	unsigned int slept = bat->asleep_s;
++	int latch = 0, ref, soc;
++
++	bat->asleep_s = 0;
++	if (!slept && !online)
++		return;
++	if (slept && !online && iio_read_channel_processed(bat->boot_ocv, &latch) < 0)
++		latch = 0;
++	ref = z1_sleep_anchor(&bat->sleep_gauge, slept, latch, mv, bat->spread_mv, online);
++	if (!ref || bat->ui.low_confirmed || bat->ui.recovery_limited)
++		return;
++	soc = 100 - z1_oam_by_voltage(&z1_oam_stock_profile, ref, false);
++	if (soc >= bat->ui.capacity || soc >= 100 - bat->oam.d5)
++		return;
++	if (z1_oam_init_soc(&bat->oam, &z1_oam_stock_profile, ref, soc)) {
++		bat->check.smoothing = true;
++		dev_info(&bat->psy->dev, "[z1soc] sleep ref=%d UI=%d target=%d\n",
++			 ref, bat->ui.capacity, soc);
++	}
++}
++
+ static void gab_z1_oam_work(struct work_struct *work)
+ {
+ 	struct gab *adc_bat = container_of(to_delayed_work(work), struct gab,
+@@ -408,6 +435,7 @@
+ 				}
+ 			}
+ 			z1_oam_update(&adc_bat->oam, &z1_oam_stock_profile, oam_mv, elapsed);
++			gab_reconcile_sleep(adc_bat, mv, supplied > 0);
+ 			if (supplied)
+ 				adc_bat->check.boot_mv = 0;
+ 			if (elapsed < 8 || elapsed > 15 || now > 180)
+@@ -456,6 +484,8 @@
+ 	if (!ret && supplied < 0)
+ 		ret = supplied;
+ 	if (ret) {
++		adc_bat->sleep_gauge = (struct z1_sleep_gauge){};
++		adc_bat->asleep_s = 0;
+ 		adc_bat->good_samples = 0;
+ 		z1_battery_ui_sample_failed(&adc_bat->ui);
+ 		adc_bat->check = (struct z1_soc_check){};
+@@ -891,6 +921,7 @@
+ 
+ 	if (adc_bat->use_oam) {
+ 		cancel_delayed_work_sync(&adc_bat->oam_work);
++		adc_bat->suspend_s = ktime_get_boottime_seconds();
+ 		z1_battery_ui_sample_failed(&adc_bat->ui);
+ 		adc_bat->check = (struct z1_soc_check){};
+ 	}
+@@ -915,6 +946,9 @@
+ 			      msecs_to_jiffies(JITTER_DEFAULT));
+ 	if (adc_bat->use_oam) {
+ 		adc_bat->oam_sample_s = ktime_get_boottime_seconds();
++		if (adc_bat->suspend_s && adc_bat->oam_sample_s > adc_bat->suspend_s)
++			adc_bat->asleep_s += adc_bat->oam_sample_s - adc_bat->suspend_s;
++		adc_bat->suspend_s = 0;
+ 		schedule_delayed_work(&adc_bat->oam_work, Z1_OAM_SWEEP_SECONDS * HZ);
+ 	}
+ 
+--- a/drivers/power/supply/z1_soc_recovery.h
++++ b/drivers/power/supply/z1_soc_recovery.h
+@@ -5,6 +5,43 @@
+ #include "z1_battery_profile.h"
+ #include "z1_battery_ui.h"
+ 
++/* Accumulate actual sleep only, not awake time between short s2idle
++ * sessions. Require distinct quiet windows if ADC8 has not changed.
++ */
++struct z1_sleep_gauge {
++	unsigned int seconds, window;
++	int last_latch, previous_mv;
++};
++
++static inline int z1_sleep_anchor(struct z1_sleep_gauge *g, unsigned int seconds,
++				   int latch, int mv, int spread, bool online)
++{
++	int ref = 0, previous = g->previous_mv;
++
++	if (online || mv < 3400 || mv > 4300) {
++		*g = (struct z1_sleep_gauge){ .last_latch = latch };
++		return 0;
++	}
++	if (!seconds)
++		return 0;
++	g->seconds += seconds;
++	g->window += seconds;
++	if (g->seconds >= 3600 && g->last_latch > 0 && latch != g->last_latch &&
++	    latch >= mv && latch <= mv + 90 && latch <= 4350 && spread <= 30)
++		ref = latch;
++	g->last_latch = latch;
++	if (!ref && g->window >= 300) {
++		g->window = 0;
++		g->previous_mv = spread <= 30 ? mv : 0;
++		if (g->seconds >= 3600 && g->previous_mv && previous &&
++		    mv >= previous - 30 && mv <= previous + 30)
++			ref = (mv > previous ? mv : previous) + 40;
++	}
++	if (ref)
++		*g = (struct z1_sleep_gauge){ .last_latch = latch };
++	return ref;
++}
++
+ struct z1_soc_check {
+ 	int boot_mv, lo, hi, count;
+ 	bool smoothing;
+--- a/drivers/power/supply/z1_battery_seed.h
++++ b/drivers/power/supply/z1_battery_seed.h
+@@ -7,8 +7,8 @@
+ #define Z1_BOOT_OCV_CHARGER_OFFSET_MV 200
+ 
+ /* ADC8 is a 15-bit PCHR wakeup latch, not a live terminal sample.
+- * Apply the stock charger offset once. Never compare SOC against a loaded
+- * BATSNS to reject this latch: hundreds of mV of boot sag are possible.
++ * Apply the stock charger offset once. Compare with a separate live
++ * sample before treating the latch as an initial gauge observation.
+  */
+ static inline int z1_battery_boot_ocv_mv(int raw_mv, bool supplied)
+ {
+@@ -25,6 +25,18 @@
+ 	return soc >= 1 && soc <= 100;
+ }
+ 
++/* Corroborate ADC8 against the stock profile at the live voltage.
++ * Rejecting a stale latch does not establish that the RTC is wrong.
++ */
++static inline bool z1_seed_agrees(int ocv_mv, int live_mv, int ocv_soc, int live_soc)
++{
++	int dv = ocv_mv - live_mv, delta = ocv_soc - live_soc;
++
++	return ocv_mv >= 3000 && ocv_mv <= 4350 &&
++		dv >= -90 && dv <= 90 && delta >= -30 && delta <= 30 &&
++		(ocv_soc != 100 || live_soc >= 90);
++}
++
+ /*
+  * LK 0 means NORMAL, 8/9 mean KPOC, not warm/cold reset causes. All can
+  * follow charging or a reset with a stale ADC8 latch. Retain continuity on
+@@ -41,8 +53,13 @@
+ 	int delta = voltage_soc - rtc_soc;
+ 	int voltage_delta = batsns_mv - ocv_mv;
+ 
+-	if (!z1_battery_rtc_valid(rtc_soc))
++	if (!z1_battery_rtc_valid(rtc_soc)) {
++		if (batsns_mv <= Z1_UI_ZERO_MV)
++			return 0;
++		if (batsns_mv <= Z1_UI_LOW_MV || (!voltage_soc && supplied))
++			return 1;
+ 		return voltage_soc;
++	}
+ 	if (boot_mode == 0 || boot_mode == 8 || boot_mode == 9)
+ 		return rtc_soc;
+ 	if (!supplied && ocv_mv >= 3000 && ocv_mv <= 4350 &&
+--- a/drivers/power/supply/z1_charge_policy.h
++++ b/drivers/power/supply/z1_charge_policy.h
+@@ -48,7 +48,34 @@
+ 	Z1_ESR_CRITICAL = 3,
+ };
+ 
++/* Stock 20 samples, discard two at each end. Collect across existing
++ * watchdog polls instead of issuing a long burst of ADC conversions.
++ * Only the estimator consumes this window. The safety checks stay live.
++ */
++struct z1_window {
++	int bat[20], sense[20];
++	unsigned int n, pos;
++	u64 last_ms;
++};
++
++static inline int z1_trim20(const int *v, int *spread)
++{
++	int a[20], i, j, sum = 0;
++
++	for (i = 0; i < 20; i++) {
++		for (j = i; j && a[j - 1] > v[i]; j--)
++			a[j] = a[j - 1];
++		a[j] = v[i];
++	}
++	for (i = 2; i < 18; i++)
++		sum += a[i];
++	*spread = a[17] - a[2];
++	return sum / 16;
++}
++
+ struct z1_sample {
++	int avg_mv, avg_ma;
++	bool quiet, off_quiet;
+ 	int batsns_mv;
+ 	int isense_mv;
+ 	int vcdt_mv;
+@@ -61,7 +88,54 @@
+ 	bool valid;
+ };
+ 
++static inline void z1_collect(struct z1_window *w, struct z1_sample *s,
++			      const int *b, const int *i, bool charging, u64 now)
++{
++	int k, db, di, sense;
++
++	s->quiet = false;
++	s->off_quiet = false;
++	s->avg_mv = s->avg_ma = 0;
++	if (!charging || !s->valid || now - w->last_ms > 1500)
++		w->n = w->pos = 0;
++	if (!s->valid)
++		return;
++	for (k = 0; k < 3; k++) {
++		if (b[k] < 2500 || b[k] > 4450 || i[k] < 2500 || i[k] > 4500 ||
++		    i[k] - b[k] > 140 || i[k] - b[k] < -140) {
++			w->n = w->pos = 0;
++			return;
++		}
++		if (!charging) {
++			if (i[k] - b[k] > 5 || b[k] - i[k] > 5 ||
++			    b[k] - s->batsns_mv > 20 || s->batsns_mv - b[k] > 20)
++				return;
++			continue;
++		}
++		w->bat[w->pos] = b[k];
++		w->sense[w->pos] = i[k];
++		w->pos = (w->pos + 1) % 20;
++		if (w->n < 20)
++			w->n++;
++	}
++	if (!charging) {
++		s->off_quiet = true;
++		return;
++	}
++	w->last_ms = now;
++	if (w->n != 20)
++		return;
++	s->avg_mv = z1_trim20(w->bat, &db);
++	sense = z1_trim20(w->sense, &di);
++	s->avg_ma = (sense - s->avg_mv) * 5;
++	s->quiet = db <= 40 && di <= 40 &&
++		s->avg_mv - s->batsns_mv <= 25 && s->batsns_mv - s->avg_mv <= 25;
++}
++
+ struct z1_session {
++	int ir_min, ir_max, ir_peak, ir_sum, ir_count, confirmed_ir;
++	int filtered_on_mv, filtered_on_ma;
++	bool quiet_on;
+ 	u64 last_ms;
+ 	u64 charge_ms;
+ 	u64 cv_ms;
+@@ -226,25 +300,69 @@
+ 	session->cs_code = cur;
+ }
+ 
+-static void z1_update_dc_ir(struct z1_session *session, int v_off_mv, int i_off_ma)
++/* A single large step can restrict power immediately. It cannot authorize
++ * boost or change gauge compensation. Require three independent, consistent
++ * transitions for that. No extra charge interruptions are requested.
++ */
++static void z1_update_dc_ir(struct z1_session *s, const struct z1_sample *off,
++			    int off_ma, u64 now)
+ {
+-	int dv = session->relax_on_mv - v_off_mv;
+-	int di = session->relax_on_ma - i_off_ma;
+-	int ir;
+-
+-	if (di < 150 || dv <= 0)
+-		return;
++	int dv = s->relax_on_mv - off->batsns_mv;
++	int di = s->relax_on_ma - off_ma;
++	int ir = dv > 0 && di >= 150 ? dv * 1000 / di : 0;
++
++	if (ir >= 10) {
++		s->dc_ir_mohm = ir;
++		if (ir > 550)
++			s->esr_grade = Z1_ESR_CRITICAL;
++		else if (ir > 320 && s->esr_grade != Z1_ESR_CRITICAL)
++			s->esr_grade = Z1_ESR_AGED;
++	}
++	if (!s->quiet_on || !off->off_quiet || off->two_wire_fallback ||
++	    now - s->relax_start > 2000 || ir < 10 || ir > 2500)
++		goto reject;
++	dv = s->filtered_on_mv - off->batsns_mv;
++	di = s->filtered_on_ma - off_ma;
++	if (dv <= 0 || di < 150 || di > 350)
++		goto reject;
+ 	ir = dv * 1000 / di;
+-	if (ir < 10 || ir > 2500)
++	if (ir < 10 || ir > 2500 || ir - s->dc_ir_mohm > 150 ||
++	    s->dc_ir_mohm - ir > 150)
++		goto reject;
++	if ((s->confirmed_ir && (ir > s->confirmed_ir + 150 ||
++				 ir < s->confirmed_ir - 150)) ||
++	    (s->ir_count && (ir > s->ir_min + 150 || ir < s->ir_max - 150))) {
++		s->confirmed_ir = s->ir_count = 0;
++		if (s->esr_grade == Z1_ESR_GOOD)
++			s->esr_grade = Z1_ESR_UNKNOWN;
++	}
++	if (!s->ir_count) {
++		s->ir_peak = 0;
++		s->ir_min = s->ir_max = ir;
++		s->ir_count = s->ir_sum = 0;
++	}
++	if (ir < s->ir_min)
++		s->ir_min = ir;
++	if (ir > s->ir_max)
++		s->ir_max = ir;
++	if (s->dc_ir_mohm > s->ir_peak)
++		s->ir_peak = s->dc_ir_mohm;
++	s->ir_sum += ir;
++	if (++s->ir_count < 3)
+ 		return;
+-	session->dc_ir_mohm = session->dc_ir_mohm ?
+-		(session->dc_ir_mohm * 3 + ir) / 4 : ir;
+-	if (session->dc_ir_mohm > 550)
+-		session->esr_grade = Z1_ESR_CRITICAL;
+-	else if (session->dc_ir_mohm > 320)
+-		session->esr_grade = Z1_ESR_AGED;
++	s->confirmed_ir = s->ir_sum - s->ir_max - s->ir_min;
++	if (s->ir_max > 550 || s->ir_peak > 550)
++		s->esr_grade = Z1_ESR_CRITICAL;
++	else if (s->ir_max > 320 || s->ir_peak > 320)
++		s->esr_grade = Z1_ESR_AGED;
+ 	else
+-		session->esr_grade = Z1_ESR_GOOD;
++		s->esr_grade = Z1_ESR_GOOD;
++	s->ir_count = 0;
++	return;
++reject:
++	s->ir_count = s->confirmed_ir = 0;
++	if (s->esr_grade == Z1_ESR_GOOD)
++		s->esr_grade = Z1_ESR_UNKNOWN;
+ }
+ 
+ static enum z1_decision z1_policy_step(struct z1_session *session,
+@@ -322,7 +440,7 @@
+ 	}
+ 	if (session->relaxing) {
+ 		if (!charging && now - session->relax_start >= 1000) {
+-			z1_update_dc_ir(session, mv, current_ma);
++			z1_update_dc_ir(session, sample, current_ma, now);
+ 			session->relaxing = false;
+ 			session->cc_active_ms = 0;
+ 			return Z1_CHARGE;
+@@ -341,6 +459,9 @@
+ 			session->cc_active_ms += elapsed;
+ 			if (session->cc_active_ms >= relax_interval) {
+ 				session->initial_relax_done = true;
++				session->quiet_on = sample->quiet && !sample->two_wire_fallback;
++				session->filtered_on_mv = sample->avg_mv;
++				session->filtered_on_ma = sample->avg_ma;
+ 				session->relax_on_mv = mv;
+ 				session->relax_on_ma = current_ma;
+ 				session->relax_start = now;
+--- a/drivers/power/supply/z1_battery_ui.h
++++ b/drivers/power/supply/z1_battery_ui.h
+@@ -16,6 +16,8 @@
+ struct z1_battery_ui {
+ 	int capacity;
+ 	unsigned int down_sweeps;
++	unsigned int supplied_sweeps;
++	int supplied_target;
+ 	bool initialized;
+ 	unsigned int low_sweeps, zero_sweeps, recovery_sweeps;
+ 	bool low_confirmed, zero_confirmed, recovery_limited;
+@@ -24,6 +26,7 @@
+ /* A failed sweep breaks confirmation, but cannot establish recovery. */
+ static inline void z1_battery_ui_sample_failed(struct z1_battery_ui *ui)
+ {
++	ui->supplied_sweeps = 0;
+ 	ui->low_sweeps = ui->zero_sweeps = ui->recovery_sweeps = 0;
+ }
+ 
+@@ -37,6 +40,18 @@
+ 		ui->initialized = true;
+ 	}
+ 
++	/* A plugged-in device may still be discharging. Only release a
++	 * stale high UI after five minutes at the same lower OAM target.
++	 * A changing estimate, failed sweep or cable transition restarts
++	 * the wait. Keep the existing independent low-voltage path.
++	 */
++	if (!supplied || vbat_mv <= Z1_UI_LOW_MV || ui->low_confirmed ||
++	    ui->recovery_limited || raw_soc >= ui->capacity ||
++	    raw_soc != ui->supplied_target) {
++		ui->supplied_sweeps = 0;
++		ui->supplied_target = raw_soc;
++	}
++
+ 	/*
+ 	 * A high/stale OCV or retained estimate must not hide sustained low
+ 	 * terminal voltage for minutes. Confirm consecutive fresh observations rather
+@@ -92,11 +107,15 @@
+ 
+ 	/*
+ 	 * Monotonic SOC lock against charger/load interference:
+-	 * - While charging (supplied), never decrease displayed UI %.
++	 * - While supplied, ignore short-lived decreases.
+ 	 * - While discharging (!supplied), never jump displayed UI % upward.
+ 	 */
+ 	if (ui->capacity > raw_soc && ui->capacity > 1) {
+ 		if (supplied) {
++			if (vbat_mv > Z1_UI_LOW_MV && ++ui->supplied_sweeps >= 31) {
++				ui->capacity--;
++				ui->supplied_sweeps = 0;
++			}
+ 			ui->down_sweeps = 0;
+ 		} else if (ui->down_sweeps == Z1_UI_DOWN_HOLD_SWEEPS) {
+ 			ui->capacity--;
