@@ -1,0 +1,21 @@
+#!/bin/bash
+set -eu
+ulimit -c 0
+for app in SystemUI Trebuchet Settings; do
+    context='PCL[]'
+    if [[ $app == Settings ]]; then
+        context='PCL[/system/framework/org.apache.http.legacy.boot.jar]'
+    fi
+    dir=/system/priv-app/$app
+    ./run /system/bin/dex2oat --dex-file="$dir/$app.apk" \
+        --oat-file="/data/local/tmp/$app-speed.odex" --instruction-set=arm \
+        --instruction-set-variant=cortex-a7 --instruction-set-features=default \
+        --compiler-filter=quicken --boot-image=/system/framework/boot.art \
+        --runtime-arg -Xms64m --runtime-arg -Xmx256m -j1 \
+        --class-loader-context="$context" --compiler-filter=speed \
+        --runtime-arg -Xnorelocate --compile-pic --compilation-reason=prebuilt
+    mkdir -p "root$dir/oat/arm"
+    for ext in odex vdex; do
+        cp "root/data/local/tmp/$app-speed.$ext" "root$dir/oat/arm/$app.$ext"
+    done
+done

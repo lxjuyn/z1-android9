@@ -1,0 +1,18 @@
+#!/bin/bash
+set -eu
+ulimit -c 0
+vm=(./run /system/bin/dalvikvm32 -Xnorelocate -Xnoimage-dex2oat -cp)
+probe=/data/local/tmp/check.dex
+jar=/system/framework/services.jar
+for app in SystemUI Trebuchet Settings services; do
+    context='PCL[]'
+    path=/system/priv-app/$app/$app.apk
+    case "$app" in
+        Settings) context='PCL[/system/framework/org.apache.http.legacy.boot.jar]' ;;
+        services) path=$jar ;;
+    esac
+    result=$("${vm[@]}" "$probe" Probe "$path" "$context")
+    echo "$app getDexOptNeeded=$result"
+    [[ $result == 0 ]]
+done
+"${vm[@]}" "$jar:$probe" LoadPolicy | grep -Fx 'class com.android.server.net.NetworkPolicyManagerService'

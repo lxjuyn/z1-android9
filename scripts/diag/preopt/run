@@ -1,0 +1,12 @@
+#!/bin/bash
+set -eu
+cd "$(dirname "$0")"
+. ./env
+export ANDROID_ROOT=/system ANDROID_DATA=/data LD_LIBRARY_PATH=/system/lib ANDROID_LOG_TAGS='*:i'
+exec unshare -Urmfp --mount-proc bash -ec '
+mount --bind /proc root/proc
+mount -t tmpfs tmpfs root/dev
+for d in null zero random urandom; do touch root/dev/$d; mount --bind /dev/$d root/dev/$d; done
+ln -s /system/vendor root/vendor 2>/dev/null || :
+exec chroot root /q -cpu cortex-a7 "$@"
+' sh "$@"

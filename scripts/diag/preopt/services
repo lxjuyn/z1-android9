@@ -1,0 +1,9 @@
+#!/bin/bash
+set -eu
+ulimit -c 0
+./run /system/bin/dex2oat --dex-file=/system/framework/services.jar \
+ --oat-file=/data/local/tmp/services.odex --app-image-file=/data/local/tmp/services.art \
+ --profile-file=/system/framework/services.jar.prof '--class-loader-context=&' \
+ --instruction-set=arm --instruction-set-variant=cortex-a7 --instruction-set-features=default \
+ --compiler-filter=speed --boot-image=/system/framework/boot.art --runtime-arg -Xms64m \
+ --runtime-arg -Xmx256m --runtime-arg -Xnorelocate --compile-pic --compilation-reason=prebuilt -j2
