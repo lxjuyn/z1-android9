@@ -1,0 +1,138 @@
+--- a/drivers/power/supply/z1_charge_policy.h
++++ b/drivers/power/supply/z1_charge_policy.h
+@@ -499,14 +499,19 @@
+ 	if (charging && mv >= 3200 && mv < 4050 && mv < target_mv - 25) {
+ 		u64 relax_interval = 0;
+ 
+-		if (mv >= 3800)
+-			relax_interval = session->dc_ir_mohm ? 180000 : 9000;
+-		else if (!session->initial_relax_done)
++		/* A rejected resistance estimate must not trigger a 9 s
++		 * retry loop. Count actual charging time, including across
++		 * the 3800 mV boundary, and wait for a quiet ADC window.
++		 */
++		if (!session->initial_relax_done)
+ 			relax_interval = 150000;
++		else if (mv >= 3800)
++			relax_interval = 180000;
+ 
+ 		if (relax_interval) {
+ 			session->cc_active_ms += elapsed;
+-			if (session->cc_active_ms >= relax_interval) {
++			if (session->cc_active_ms >= relax_interval && sample->quiet &&
++			    !sample->two_wire_fallback) {
+ 				session->initial_relax_done = true;
+ 				session->quiet_on = sample->quiet && !sample->two_wire_fallback;
+ 				session->filtered_on_mv = sample->avg_mv;
+--- a/drivers/power/supply/z1_charger.c
++++ b/drivers/power/supply/z1_charger.c
+@@ -198,6 +198,7 @@
+ 	struct z1_window window;
+ 	struct z1_session session;
+ 	int last_ocv_uv;
++	u64 ocv_sample_ms;
+ 	int applied_cs_code;
+ 	/* A verified register setting is not a cell current measurement. */
+ 	int verified_cs;
+@@ -1043,7 +1044,8 @@
+ 		   chg->charging, div_u64(ktime_get_boottime_ns(), NSEC_PER_MSEC));
+ 	if (sample->valid && sample->batsns_mv >= 2500 && sample->batsns_mv <= 4450) {
+ 		if (!chg->charging) {
+-			chg->last_ocv_uv = sample->batsns_mv * 1000;
++			/* A stopped diagnostic sample is not a charge estimate. */
++			chg->last_ocv_uv = 0;
+ 		} else if (sample->isense_mv >= 2500) {
+ 			int i_ma = sample->quiet ? sample->avg_ma :
+ 				(sample->isense_mv - sample->batsns_mv) * 5;
+@@ -1059,6 +1061,7 @@
+ 			if (ocv_mv >= 2500 && ocv_mv <= 4450) {
+ 				int ocv_uv = ocv_mv * 1000;
+ 
++				chg->ocv_sample_ms = div_u64(ktime_get_boottime_ns(), 1000000);
+ 				chg->last_ocv_uv = chg->last_ocv_uv ?
+ 					(chg->last_ocv_uv * 3 + ocv_uv) / 4 : ocv_uv;
+ 			}
+@@ -1446,7 +1449,12 @@
+ 		return 0;
+ 	case POWER_SUPPLY_PROP_VOLTAGE_OCV:
+ 		mutex_lock(&chg->lock);
+-		ret = chg->last_ocv_uv > 0 ? 0 : -ENODATA;
++		ret = chg->online && chg->charging && chg->decision == Z1_CHARGE &&
++			!chg->fault_latched && !chg->last_error && !chg->disable_pending &&
++			!chg->stopping && !chg->suspended && chg->sample.valid &&
++			chg->last_ocv_uv > 0 &&
++			div_u64(ktime_get_boottime_ns(), 1000000) - chg->ocv_sample_ms <= 1500 ?
++			0 : -ENODATA;
+ 		if (!ret)
+ 			val->intval = chg->last_ocv_uv;
+ 		mutex_unlock(&chg->lock);
+--- a/drivers/power/supply/generic-adc-battery.c
++++ b/drivers/power/supply/generic-adc-battery.c
+@@ -399,6 +399,7 @@
+ 	u64 now = ktime_get_boottime_seconds();
+ 	u64 elapsed = now - adc_bat->oam_sample_s;
+ 	bool initialized = adc_bat->oam.initialized;
++	bool charge_ok = false;
+ 	int capacity, ret, mv, supplied;
+ 
+ 	if (READ_ONCE(adc_bat->stopping))
+@@ -425,7 +426,13 @@
+ 				union power_supply_propval ocv_val;
+ 
+ 				if (usb) {
+-					if (!power_supply_get_property(usb,
++					charge_ok = !power_supply_get_property(usb,
++							POWER_SUPPLY_PROP_STATUS, &ocv_val) &&
++						ocv_val.intval == POWER_SUPPLY_STATUS_CHARGING &&
++						!power_supply_get_property(usb,
++							POWER_SUPPLY_PROP_HEALTH, &ocv_val) &&
++						ocv_val.intval == POWER_SUPPLY_HEALTH_GOOD;
++					if (charge_ok && !power_supply_get_property(usb,
+ 							POWER_SUPPLY_PROP_VOLTAGE_OCV,
+ 							&ocv_val) &&
+ 					    ocv_val.intval >= 2500000 &&
+@@ -457,7 +464,7 @@
+ 						 adc_bat->check.hi);
+ 				}
+ 			}
+-			if (supplied && now >= 150) {
++			if (charge_ok && now >= 150) {
+ 				u64 seq = 0;
+ 				int uv = z1_charger_get_relaxed_ocv_uv(&seq);
+ 
+@@ -496,9 +503,9 @@
+ 			bool was_low = adc_bat->ui.low_confirmed;
+ 			bool was_zero = adc_bat->ui.zero_confirmed;
+ 
+-			capacity = z1_step_soc(&adc_bat->check, &adc_bat->ui,
+-						       100 - adc_bat->oam.d5, mv,
+-						       supplied > 0);
++			capacity = z1_supply_step(&adc_bat->check, &adc_bat->ui,
++						  100 - adc_bat->oam.d5, mv,
++						  supplied > 0, charge_ok);
+ 			if (was_low != adc_bat->ui.low_confirmed ||
+ 			    was_zero != adc_bat->ui.zero_confirmed)
+ 				dev_info(&adc_bat->psy->dev,
+--- a/drivers/power/supply/z1_soc_recovery.h
++++ b/drivers/power/supply/z1_soc_recovery.h
+@@ -131,4 +131,20 @@
+ 	ui->down_sweeps = 0;
+ 	return z1_battery_ui_update(ui, next, mv, online);
+ }
++
++/* A cable with no confirmed charge must not advance an old upward ramp.
++ * Keep physical presence separate for sleep and unplug reconciliation.
++ */
++static inline int z1_supply_step(struct z1_soc_check *check,
++				 struct z1_battery_ui *ui, int raw, int mv,
++				 bool online, bool charge_ok)
++{
++	if (online && !charge_ok && ui->initialized) {
++		check->smoothing = false;
++		check->recovered = 0;
++		if (raw > ui->capacity)
++			raw = ui->capacity;
++	}
++	return z1_step_soc(check, ui, raw, mv, online && charge_ok);
++}
+ #endif

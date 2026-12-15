@@ -1,0 +1,32 @@
+--- a/test_z1_charge_policy.py
++++ b/test_z1_charge_policy.py
+@@ -8,7 +8,7 @@
+ import unittest
+ 
+ 
+-SUPPLY = Path(__file__).resolve().parents[3] / "fork_linux/drivers/power/supply"
++SUPPLY = Path(os.environ["Z1_QMAX_TREE"]) / "drivers/power/supply"
+ 
+ HARNESS = r"""
+ #include <assert.h>
+@@ -314,15 +314,14 @@
+     int target_mv = 0, cv_code = 0;
+     struct z1_sample s = sample_at(3800);
+     s.isense_mv = 3840; /* 200 mA */
+-    assert(z1_evaluate(&state, &s, Z1_PROTECT, true, true, 2000) == Z1_CHARGE);
+-    assert(z1_evaluate(&state, &s, Z1_PROTECT, true, true, 4000) == Z1_CHARGE);
+-    assert(z1_evaluate(&state, &s, Z1_PROTECT, true, true, 6000) == Z1_CHARGE);
+-    assert(z1_evaluate(&state, &s, Z1_PROTECT, true, true, 8000) == Z1_CHARGE);
+-    assert(z1_evaluate(&state, &s, Z1_PROTECT, true, true, 10000) == Z1_RELAX);
++    s.quiet=true; s.avg_mv=3800; s.avg_ma=200;
++    for(u64 now=2000; now<150000; now+=2000)
++        assert(z1_evaluate(&state, &s, Z1_PROTECT, true, true, now)==Z1_CHARGE);
++    assert(z1_evaluate(&state, &s, Z1_PROTECT, true, true, 150000)==Z1_RELAX);
+     assert(state.relaxing);
+     /* Relax sample: drop 120 mV when current drops 200->0 mA => 600 mOhm (CRITICAL) */
+     struct z1_sample relax = sample_at(3680);
+-    assert(z1_evaluate(&state, &relax, Z1_PROTECT, true, false, 12000) == Z1_CHARGE);
++    assert(z1_evaluate(&state, &relax, Z1_PROTECT, true, false, 152000) == Z1_CHARGE);
+     assert(!state.relaxing);
+     assert(state.dc_ir_mohm == 600 && state.esr_grade == Z1_ESR_CRITICAL);
+     z1_effective_limits(&state, &relax, Z1_PROTECT, &target_mv, &cv_code);
