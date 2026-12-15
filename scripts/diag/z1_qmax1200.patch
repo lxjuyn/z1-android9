@@ -1,0 +1,5 @@
+--- a/drivers/power/supply/z1_battery_oam.h
++++ b/drivers/power/supply/z1_battery_oam.h
+@@ -14 +14 @@
+-#define Z1_OAM_QMAX_MAH		800
++#define Z1_OAM_QMAX_MAH		1200
