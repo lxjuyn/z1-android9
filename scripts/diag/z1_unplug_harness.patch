@@ -1,0 +1,35 @@
+--- a/test_z1_charger_faults.py
++++ b/test_z1_charger_faults.py
+@@ -96,6 +96,9 @@
+             "static int z1_charger_check_faults(",
+             "static void z1_charger_record_feed(",
+             "static void z1_charger_early_snapshot(",
++            "static void z1_cpu_cap(",
++            "static void z1_cpu_drop(",
++            "static int z1_cpu_budget(",
+             "static int z1_charger_read_online(",
+             "static int z1_charger_read_batsns_uv(",
+             "static void z1_charger_log_unplug(",
+@@ -199,6 +202,22 @@
+ 	return dividend / divisor;
+ }
+ struct device { int unused; };
++struct freq_qos_request { int value; };
++struct cpufreq_policy { int constraints; };
++static struct cpufreq_policy policy;
++static int qos_error;
++#define FREQ_QOS_MAX 2
++#define dev_info_ratelimited(...) ((void)0)
++#define cpufreq_cpu_get(cpu) (&policy)
++#define cpufreq_cpu_put(cpu) ((void)0)
++#define freq_qos_remove_request(req) ((req)->value = 0)
++#define freq_qos_add_request(c, req, type, value) freq_qos_update_request(req, value)
++static int freq_qos_update_request(struct freq_qos_request *r, int khz)
++{
++    if (qos_error) return qos_error;
++    r->value = khz;
++    return 0;
++}
+ struct work_struct { int unused; };
+ struct delayed_work { struct work_struct work; };
+ struct iio_channel { int mv; int error; int reads; };

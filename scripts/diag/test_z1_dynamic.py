@@ -10,7 +10,7 @@ class Dynamic(unittest.TestCase):
 
     def simulate(self, change='', temp=245, last='charging', voltage=3950000, blank=0):
         seq = [('desktop','charging',3950000)]*9 + [('desktop',last,voltage)]
-        samples = [(f'pmic_mc=38000 cpu_mc=44000 charge_ms={i*2000} esr_grade=good two_wire=0 cs_code=14',245)
+        samples = [(f'pmic_mc=38000 cpu_mc=44000 charge_ms={i*2000} esr_grade=good two_wire=0 cs_code=14 cpu_budget_khz=1300000',245)
                    for i in range(1,11)]
         line = samples[-1][0]
         if change:

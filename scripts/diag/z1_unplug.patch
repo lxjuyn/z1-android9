@@ -1,0 +1,163 @@
+--- a/drivers/power/supply/z1_charger.c
++++ b/drivers/power/supply/z1_charger.c
+@@ -53,6 +53,7 @@
+ #include <linux/of.h>
+ #include <linux/of_irq.h>
+ #include <linux/suspend.h>
++#include <linux/cpufreq.h>
+ #include <linux/iio/consumer.h>
+ #include <linux/interrupt.h>
+ #include <linux/ktime.h>
+@@ -199,6 +200,10 @@
+ 	bool charging;			/* charge enable bits applied */
+ 	bool disable_pending;		/* stop/cleanup must complete before enabling */
+ 	int cable_irq;
++	struct cpufreq_policy *cpu_policy;
++	struct freq_qos_request cpu_req;
++	int cpu_cap, paused_mv;
++	u64 cap_until, paused_at;
+ 	bool suspended;
+ 	bool stopping;			/* remove/shutdown: never enable again */
+ 	unsigned int fault_latched;	/* reset only on a successful offline read */
+@@ -342,6 +347,71 @@
+ 	return 0;
+ }
+ 
++/* Independent upper bound on the shared CPU cluster. The cpufreq core
++ * applies the aggregate asynchronously. Never wait for DVFS on a PMIC IRQ.
++ * Called only with chg->lock held. The CPU policy can probe after us.
++ */
++static void z1_cpu_cap(struct z1_charger *chg, int khz)
++{
++	int ret;
++
++	if (chg->stopping || chg->cpu_cap == khz)
++		return;
++	if (!chg->cpu_policy) {
++		struct cpufreq_policy *p = cpufreq_cpu_get(0);
++
++		if (!p)
++			return;
++		ret = freq_qos_add_request(&p->constraints, &chg->cpu_req,
++					   FREQ_QOS_MAX, khz);
++		if (ret < 0) {
++			cpufreq_cpu_put(p);
++			goto failed;
++		}
++		chg->cpu_policy = p;
++	} else {
++		ret = freq_qos_update_request(&chg->cpu_req, khz);
++		if (ret < 0)
++			goto failed;
++	}
++	chg->cpu_cap = khz;
++	dev_info_ratelimited(chg->dev, "[z1cap] request=%d paused_mv=%d\n",
++			     khz, chg->paused_mv);
++	return;
++failed:
++	dev_warn_ratelimited(chg->dev, "[z1cap] QoS failed %d\n", ret);
++}
++
++static void z1_cpu_drop(struct z1_charger *chg)
++{
++	chg->paused_mv = 0;
++	chg->cap_until = ktime_get_boottime_seconds() + 9;
++	z1_cpu_cap(chg, 598000);
++}
++
++static int z1_cpu_budget(struct z1_charger *chg, bool online, u64 now)
++{
++	const struct z1_sample *s = &chg->sample;
++
++	if (now < chg->cap_until || chg->fault_latched ||
++	    chg->disable_pending || chg->last_error)
++		return 598000;
++	if (chg->cap_until && now < chg->cap_until + 6)
++		return 806000;
++	if (!online || !chg->charging || chg->decision != Z1_CHARGE ||
++	    !chg->calibrated || chg->cable_irq <= 0 ||
++	    !s->valid || s->two_wire_fallback ||
++	    chg->session.esr_grade != Z1_ESR_GOOD ||
++	    chg->paused_mv < 3850 || chg->paused_mv >= 4150 ||
++	    now - chg->paused_at > 210 ||
++	    s->batsns_mv < 3850 || s->batsns_mv >= 4150 ||
++	    s->temp_decic <= 120 || s->temp_decic >= 350 ||
++	    s->pmic_mc <= 0 || s->pmic_mc >= 48000 ||
++	    s->cpu_mc <= 0 || s->cpu_mc >= 55000)
++		return 1001000;
++	return 1300000;
++}
++
+ static bool z1_charger_update(struct z1_charger *chg)
+ {
+ 	bool was_charging = chg->charging;
+@@ -355,6 +425,7 @@
+ 
+ 	ret = z1_charger_read_online(chg, &online);
+ 	if (ret) {
++		z1_cpu_drop(chg);
+ 		chg->offline_since = 0;
+ 		chg->fault_latched |= Z1_FAULT_HW_STOP;
+ 		z1_reset_eoc(&chg->session);
+@@ -368,8 +439,11 @@
+ 	}
+ 
+ 	/* Charge policy + watchdog heartbeat ride on the same tick as the
+-	 * detection update (2 s poll, or immediately on the CHRDET IRQ). */
++	 * detection update (500 ms poll or CHRDET IRQ). */
++	if (!online && chg->online)
++		z1_cpu_drop(chg);
+ 	z1_charger_apply(chg, online);
++	z1_cpu_cap(chg, z1_cpu_budget(chg, online, ktime_get_boottime_seconds()));
+ 
+ 	if (online != chg->online) {
+ 		dev_info(chg->dev, "charger %s (RGS_CHRDET CHR_CON0[5] -> %d)\n",
+@@ -714,6 +788,8 @@
+ 	unsigned int c0;
+ 	int ret;
+ 
++	if (chg->charging)
++		z1_cpu_drop(chg);
+ 	chg->disable_pending = true;
+ 	ret = regmap_update_bits(map, MT6323_CHR_CON0,
+ 				 Z1_CHR_CON0_CSDAC_EN | Z1_CHR_CON0_CHR_EN, 0);
+@@ -957,6 +1033,9 @@
+ 	    chg->sample.batsns_mv >= 3200 && chg->sample.batsns_mv <= 4200) {
+ 		unsigned long flags;
+ 
++		/* Paused terminal sample, not a measurement of total cell current. */
++		chg->paused_mv = chg->sample.batsns_mv;
++		chg->paused_at = ktime_get_boottime_seconds();
+ 		spin_lock_irqsave(&z1_relaxed_lock, flags);
+ 		z1_relaxed_ocv_uv = chg->sample.batsns_mv * 1000;
+ 		z1_relaxed_ocv_seq++;
+@@ -1333,7 +1412,7 @@
+ 	profile = &z1_profiles[chg->mode];
+ 	z1_effective_limits(&chg->session, sample, chg->mode, &target_mv, &cv_code);
+ 	length = sysfs_emit(buf,
+-		"mode=%s calibrated=%d online=%d charging=%d pending=%d faults=%#x error=%d last_policy=%s target_mv=%d cv_code=%d valid=%d batsns_mv=%d isense_mv=%d vcdt_mv=%d baton1_mv=%d bat_temp_mv=%d pmic_mc=%d cpu_mc=%d charge_ms=%llu cv_ms=%llu max_wdt_gap_ms=%llu dc_ir_mohm=%d esr_grade=%s two_wire=%d cs_code=%d\n",
++		"mode=%s calibrated=%d online=%d charging=%d pending=%d faults=%#x error=%d last_policy=%s target_mv=%d cv_code=%d valid=%d batsns_mv=%d isense_mv=%d vcdt_mv=%d baton1_mv=%d bat_temp_mv=%d pmic_mc=%d cpu_mc=%d charge_ms=%llu cv_ms=%llu max_wdt_gap_ms=%llu dc_ir_mohm=%d esr_grade=%s two_wire=%d cs_code=%d cpu_budget_khz=%d\n",
+ 		profile->name, chg->calibrated, chg->online, chg->charging,
+ 		chg->disable_pending, chg->fault_latched, chg->last_error,
+ 		reasons[chg->decision], target_mv, cv_code,
+@@ -1341,7 +1420,8 @@
+ 		sample->baton_mv, sample->bat_temp_mv, sample->pmic_mc, sample->cpu_mc,
+ 		chg->session.charge_ms, chg->session.cv_ms, chg->max_wdt_gap_ms,
+ 		chg->session.dc_ir_mohm, grades[chg->session.esr_grade],
+-		sample->two_wire_fallback, z1_effective_cs_code(&chg->session));
++		sample->two_wire_fallback, z1_effective_cs_code(&chg->session),
++		chg->cpu_cap);
+ 	mutex_unlock(&chg->lock);
+ 	return length;
+ }
+@@ -1497,6 +1577,10 @@
+ 	struct z1_charger *chg = platform_get_drvdata(pdev);
+ 
+ 	z1_charger_stop(chg);
++	if (chg->cpu_policy) {
++		freq_qos_remove_request(&chg->cpu_req);
++		cpufreq_cpu_put(chg->cpu_policy);
++	}
+ }
+ 
+ static void z1_charger_shutdown(struct platform_device *pdev)
