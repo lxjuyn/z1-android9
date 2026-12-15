@@ -1,0 +1,79 @@
+--- a/drivers/power/supply/z1_charger.c
++++ b/drivers/power/supply/z1_charger.c
+@@ -54,0 +55 @@
++#include <linux/suspend.h>
+@@ -199,0 +201,2 @@
++	int cable_irq;
++	bool suspended;
+@@ -1225,0 +1229,4 @@
++	if (chg->suspended) {
++		mutex_unlock(&chg->lock);
++		return;
++	}
+@@ -1246,0 +1254,5 @@
++	if (chg->suspended) {
++		pm_system_wakeup();
++		mutex_unlock(&chg->lock);
++		return IRQ_HANDLED;
++	}
+@@ -1282 +1294 @@
+-	if (chg->stopping || chg->mode == Z1_DUMMY) {
++	if (chg->suspended || chg->stopping || chg->mode == Z1_DUMMY) {
+@@ -1448,0 +1461 @@
++			chg->cable_irq = irq;
+@@ -1493,0 +1507,53 @@
++/* Never pause the charge watchdog. Allow suspend only with a working
++ * cable IRQ and a hardware-confirmed idle, unplugged charger. */
++static bool z1_suspend_idle(struct z1_charger *chg, unsigned int con0)
++{
++	return chg->cable_irq > 0 && !chg->online && !chg->charging &&
++	       !chg->stopping && !chg->disable_pending && !chg->fault_latched &&
++	       !chg->last_error && !chg->have_wdt_timestamp &&
++	       !(con0 & (BIT(Z1_CHR_CON0_RGS_CHRDET_SHIFT) |
++			 Z1_CHR_CON0_CHR_EN | Z1_CHR_CON0_CSDAC_EN));
++}
++
++static int z1_charger_suspend(struct device *dev)
++{
++	struct z1_charger *chg = dev_get_drvdata(dev);
++	unsigned int con0;
++	int ret = -EBUSY;
++
++	mutex_lock(&chg->lock);
++	if (!z1_suspend_idle(chg, 0))
++		goto out;
++	ret = enable_irq_wake(chg->cable_irq);
++	if (ret)
++		goto out;
++	ret = regmap_read(chg->regmap, MT6323_CHR_CON0, &con0);
++	if (ret || !z1_suspend_idle(chg, con0)) {
++		disable_irq_wake(chg->cable_irq);
++		ret = ret ?: -EBUSY;
++		goto out;
++	}
++	chg->suspended = true;
++out:
++	mutex_unlock(&chg->lock);
++	if (!ret)
++		cancel_delayed_work_sync(&chg->poll_work);
++	return ret;
++}
++
++static int z1_charger_resume(struct device *dev)
++{
++	struct z1_charger *chg = dev_get_drvdata(dev);
++
++	mutex_lock(&chg->lock);
++	if (chg->suspended) {
++		disable_irq_wake(chg->cable_irq);
++		chg->suspended = false;
++		mod_delayed_work(system_highpri_wq, &chg->poll_work, 0);
++	}
++	mutex_unlock(&chg->lock);
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(z1_charger_pm, z1_charger_suspend, z1_charger_resume);
++
+@@ -1497,0 +1564 @@
++		.pm = pm_sleep_ptr(&z1_charger_pm),

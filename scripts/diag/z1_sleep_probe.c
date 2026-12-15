@@ -1,5 +1,5 @@
-// One short window for Android's own autosuspend. Never write power/state,
-// change the RTC directly, release other locks or enable this at boot.
+// Bound Android autosuspend with a wake alarm. Release only z1diag.
+// Reconfirm charger, screen and lock state before every window.
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -80,6 +80,53 @@ static long long millis(clockid_t clock)
     return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+static bool extend_window(bool locked, bool alarm_seen, long ok, long after,
+                          long fail, long errors, long long slept, long long elapsed,
+                          int seconds)
+{
+    return locked && alarm_seen && after == ok + 1 && errors == fail &&
+           slept >= seconds * 800LL && elapsed <= (seconds + 3) * 1000LL;
+}
+
+static bool window(int seconds)
+{
+    long ok = number(STATS "success"), fail = number(STATS "fail");
+    if (ok < 0 || fail < 0 || !ready()) return false;
+    int fd = timerfd_create(CLOCK_BOOTTIME_ALARM, TFD_CLOEXEC);
+    struct itimerspec alarm = {.it_value.tv_sec = seconds};
+    if (fd < 0 || timerfd_settime(fd, 0, &alarm, NULL)) {
+        LOG("no wake alarm errno=%d\n", errno);
+        if (fd >= 0) close(fd);
+        return false;
+    }
+    long long boot = millis(CLOCK_BOOTTIME), awake = millis(CLOCK_MONOTONIC);
+    if (boot < 0 || awake < 0 || !ready()) {
+        close(fd);
+        return false;
+    }
+    LOG("allowing Android autosuspend, alarm=%ds\n", seconds);
+    if (!guard(POWER "wake_unlock")) {
+        guard(POWER "wake_lock");
+        close(fd);
+        return false;
+    }
+    struct pollfd p = {.fd = fd, .events = POLLIN};
+    for (int i = 0; i < 20; ++i) {
+        if (poll(&p, 1, 200) != 0 || number(STATS "success") != ok ||
+            number(STATS "fail") != fail || !equals(BLANK, "1") ||
+            !equals(PSU "usb/online", "0") || !equals(POWER "wake_lock", "")) break;
+    }
+    bool locked = guard(POWER "wake_lock");
+    bool alarm_seen = poll(&p, 1, 0) == 1 && (p.revents & POLLIN);
+    close(fd);
+    long long elapsed = millis(CLOCK_BOOTTIME) - boot;
+    long long slept = elapsed - (millis(CLOCK_MONOTONIC) - awake);
+    long after = number(STATS "success"), errors = number(STATS "fail");
+    LOG("guard=%d alarm=%d success=%ld->%ld fail=%ld->%ld suspended_ms=%lld irq=%ld\n",
+        locked, alarm_seen, ok, after, fail, errors, slept, number(POWER "pm_wakeup_irq"));
+    return extend_window(locked, alarm_seen, ok, after, fail, errors, slept, elapsed, seconds);
+}
+
 int main(void)
 {
 #ifdef __ANDROID__
@@ -89,34 +136,15 @@ int main(void)
 #endif
     logfd = open(ROOT "/dev/kmsg", O_WRONLY | O_CLOEXEC);
     if (logfd < 0) return 1;
-    long ok = number(STATS "success"), fail = number(STATS "fail");
-    if (ok < 0 || fail < 0 || !ready()) {
-        LOG("blocked: check stats, blank, battery, USB, RTC, mem_sleep and locks\n");
+    if (!ready() || sleep(3) || !ready()) {
+        LOG("blocked: check blank, voltage, USB, RTC, mem_sleep and locks\n");
         return 2;
     }
-    // Require a second clean battery sample beyond one charger poll.
-    if (sleep(3) || !ready()) return 2;
-    int fd = timerfd_create(CLOCK_BOOTTIME_ALARM, TFD_CLOEXEC);
-    struct itimerspec alarm = {.it_value.tv_sec = 12};
-    if (fd < 0 || timerfd_settime(fd, 0, &alarm, NULL)) {
-        LOG("no wake alarm errno=%d\n", errno);
-        return 3;
+    int seconds = 12;
+    while (window(seconds)) {
+        seconds = 180;
+        if (!ready() || sleep(3) || !ready()) break;
     }
-    long long boot = millis(CLOCK_BOOTTIME), awake = millis(CLOCK_MONOTONIC);
-    if (boot < 0 || awake < 0 || !ready()) return 2;
-    LOG("allowing Android autosuspend once, alarm=12s\n");
-    if (!guard(POWER "wake_unlock")) return 4;
-    struct pollfd p = {.fd = fd, .events = POLLIN};
-    for (int i = 0; i < 20; ++i) {
-        if (poll(&p, 1, 200) != 0 || number(STATS "success") != ok ||
-            number(STATS "fail") != fail || !equals(BLANK, "1") ||
-            !equals(PSU "usb/online", "0") || !equals(POWER "wake_lock", "")) break;
-    }
-    bool locked = guard(POWER "wake_lock");
-    close(fd);
-    long long slept = (millis(CLOCK_BOOTTIME)-boot) - (millis(CLOCK_MONOTONIC)-awake);
-    long after = number(STATS "success"), errors = number(STATS "fail");
-    LOG("guard=%d success=%ld->%ld fail=%ld->%ld suspended_ms=%lld irq=%ld\n",
-        locked, ok, after, fail, errors, slept, number(POWER "pm_wakeup_irq"));
-    return locked && after == ok+1 && errors == fail && slept > 0 ? 0 : 5;
+    // init also unconditionally restores the guard when this service exits.
+    return guard(POWER "wake_lock") ? 0 : 5;
 }

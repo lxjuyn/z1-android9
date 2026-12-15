@@ -35,6 +35,11 @@ class Smooth(unittest.TestCase):
 
     def test_movies(self):
         f = contents(*cpio(split_boot((desk.DEST/self.image).read_bytes())[-1]))
+        if 'z1artwatch' in f:
+            self.assertIn(b'exec /z1artwatch', f['z1_art_select.sh'])
+            from test_z1_art_watch import run_movie_test
+            run_movie_test()
+            return
         with tempfile.TemporaryDirectory() as tmp:
             code = f['z1_art_select.sh'].decode().replace('/system/bin','/bin').replace('/dev/',tmp+'/')
             for mode in ('normal','opt'):

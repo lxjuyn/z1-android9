@@ -102,7 +102,7 @@ static void show(void) { shown++; }
 int main(void) {
     result=1; delay=10000; assert(repair()==1 && !shown);
     result=8; assert(repair()==8 && !shown);
-    result=0; delay=1800000; assert(repair()==0 && shown==1);
+    result=0; delay=1300000; assert(repair()==0 && shown==1);
 }
 '''
         with tempfile.TemporaryDirectory() as d:

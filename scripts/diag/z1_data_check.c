@@ -112,7 +112,7 @@ static int repair(void)
         for (unsigned tick = 0; ; tick++) {
             do { got = waitpid(pid, &status, WNOHANG); } while (got < 0 && errno == EINTR);
             if (got != 0) break;
-            if (tick == 15) {
+            if (tick == 10) {
                 show();
                 do { got = waitpid(pid, &status, 0); } while (got < 0 && errno == EINTR);
                 break;
