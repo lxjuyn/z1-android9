@@ -1,0 +1,124 @@
+--- a/drivers/power/supply/z1_charger.c
++++ b/drivers/power/supply/z1_charger.c
+@@ -148,8 +148,12 @@
+ 		return 450;
+ 	case 13:
+ 		return 300;
+-	default:
++	case 14:
+ 		return 200;
++	case 15:
++		return 70;
++	default:
++		return -EINVAL;
+ 	}
+ }
+ #define Z1_CHARGER_WDT_WARN_MS		3000
+@@ -194,6 +198,14 @@
+ 	struct z1_session session;
+ 	int last_ocv_uv;
+ 	int applied_cs_code;
++	/* A verified register setting is not a cell current measurement. */
++	int verified_cs;
++	unsigned int trace_pos, trace_count;
++	struct {
++		u64 ms;
++		int bat, sense, vcdt, request, verified, filtered;
++		bool quiet;
++	} recent[5];
+ 	int applied_cv_code;
+ 	enum z1_mode mode;
+ 	enum z1_decision decision;
+@@ -703,6 +715,7 @@
+ 				return -EIO;
+ 		}
+ 	}
++	chg->verified_cs = z1_effective_cs_code(&chg->session);
+ 	return 0;
+ }
+ 
+@@ -1104,9 +1117,12 @@
+ 	    !chg->disable_pending && chg->fault_latched == Z1_FAULT_HW_STOP &&
+ 	    chg->decision == Z1_OVERCURRENT;
+ 	if (chg->off_checks && chg->oc_stopped) {
+-		int bat = z1_adc_mv(chg->chan_batsns);
+-		int sense = z1_adc_mv(chg->chan_isense);
++		int bat, sense;
+ 
++		if (!chg->chan_batsns || !chg->chan_isense ||
++		    iio_read_channel_processed_pair(chg->chan_batsns,
++						    chg->chan_isense, &bat, &sense))
++			bat = sense = -ENODATA;
+ 		chg->off_checks--;
+ 		dev_info(chg->dev, "[z1off] BAT/IS=%d/%d remaining=%u\n",
+ 			 bat, sense, chg->off_checks);
+@@ -1142,6 +1158,25 @@
+ 	}
+ 	chg->decision = z1_evaluate(&chg->session, &chg->sample, chg->mode,
+ 				    chg->calibrated, chg->charging, now);
++	/* No additional PMIC reads or serial output on the watchdog path.
++	 * The verified setting belongs to the previous successful check.
++	 * Preserve this poll's request before the ceiling is applied. */
++	if (chg->charging && chg->sample.valid) {
++		unsigned int pos = chg->trace_pos;
++
++		chg->recent[pos].ms = now;
++		chg->recent[pos].bat = chg->sample.batsns_mv;
++		chg->recent[pos].sense = chg->sample.isense_mv;
++		chg->recent[pos].vcdt = chg->sample.vcdt_mv;
++		chg->recent[pos].verified = chg->verified_cs;
++		chg->recent[pos].request = chg->decision == Z1_CHARGE ?
++			z1_effective_cs_code(&chg->session) : -1;
++		chg->recent[pos].quiet = chg->sample.quiet;
++		chg->recent[pos].filtered = chg->sample.avg_ma;
++		chg->trace_pos = (pos + 1) % 5;
++		if (chg->trace_count < 5)
++			chg->trace_count++;
++	}
+ 	/* Load steps can masquerade as a low charge current. Keep the
+ 	 * original startup setting until the sense path is validated.
+ 	 * Do not alter the fault decision, safety timers or voltage limit.
+@@ -1186,6 +1221,7 @@
+ 		if (ret)
+ 			goto failed;
+ 		chg->charging = true;
++		chg->trace_pos = chg->trace_count = 0;
+ 		chg->disable_pending = false;
+ 		return;
+ 	}
+@@ -1229,6 +1265,8 @@
+ 	chg->fault_latched |= Z1_FAULT_HW_STOP;
+ stop:
+ 	if (chg->charging || chg->disable_pending || (c0 & enables)) {
++		if (z1_charger_disable(chg))
++			chg->fault_latched |= Z1_FAULT_HW_STOP;
+ 		if (chg->decision != Z1_RELAX)
+ 			dev_warn(chg->dev,
+ 				 "charge stop: dec=%d faults=%#x err=%d CON0=%04x batsns=%d isense=%d vcdt=%d baton=%d bat_temp=%d pmic=%d cpu=%d\n",
+@@ -1237,11 +1275,23 @@
+ 				 chg->sample.vcdt_mv, chg->sample.baton_mv,
+ 				 chg->sample.bat_temp_mv, chg->sample.pmic_mc,
+ 				 chg->sample.cpu_mc);
+-		if (z1_charger_disable(chg))
+-			chg->fault_latched |= Z1_FAULT_HW_STOP;
+ 		if (chg->decision == Z1_OVERCURRENT) {
+-			if (!chg->disable_pending && !chg->charging)
++			if (!chg->disable_pending && !chg->charging) {
++				unsigned int left;
++
+ 				chg->off_checks = 3;
++				for (left = chg->trace_count; left; left--) {
++					unsigned int pos = (chg->trace_pos + 5 - left) % 5;
++
++					dev_info(chg->dev,
++						 "[z1trip] ms=%llu prev_cs=%d requested=%d bat=%d is=%d vcdt=%d trim_ok=%d trim_ma=%d\n",
++						 (unsigned long long)chg->recent[pos].ms,
++						 chg->recent[pos].verified, chg->recent[pos].request,
++						 chg->recent[pos].bat, chg->recent[pos].sense,
++						 chg->recent[pos].vcdt, chg->recent[pos].quiet,
++						 chg->recent[pos].filtered);
++				}
++			}
+ 			dev_warn_ratelimited(chg->dev,
+ 				"overcurrent paired BAT/IS mV=%d/%d,%d/%d,%d/%d pending=%d pair_us=%u,%u,%u\n",
+ 				chg->diag_bat[0], chg->diag_is[0],
