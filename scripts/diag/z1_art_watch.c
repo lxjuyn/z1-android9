@@ -74,22 +74,21 @@ static bool booting(void)
 int main(void)
 {
     if (access("/dev/z1normal.zip", R_OK) || access("/dev/z1opt.zip", R_OK)) return 1;
-    bool showing = false;
+    bool requested = false;
     int log = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
     while (booting()) {
         int pid = compiler();
-        if ((pid != 0) != showing && booting()) {
-            const char *src = pid ? "/dev/z1opt.zip" : "/dev/z1normal.zip";
-            if (symlink(src, "/dev/z1next") || rename("/dev/z1next", "/dev/z1cover.zip"))
-                return 2;
-            if (log >= 0) dprintf(log, "<6>[z1artwatch] movie=%s compiler=%d\n",
-                                  pid ? "opt" : "normal", pid);
-            if (prop("init.svc.bootanim", "running") && booting() &&
-                __system_property_set("ctl.restart", "bootanim")) return 3;
-            if (!pid) break;
-            showing = true;
+        if (requested && !pid) break;
+        if (!requested && pid && prop("init.svc.bootanim", "running") && booting()) {
+            if (__system_property_set("ctl.start", "z1_art_overlay")) return 3;
+            requested = true;
+            if (log >= 0) dprintf(log, "<6>[z1artwatch] overlay requested compiler=%d\n", pid);
         }
         usleep(200000);
+    }
+    if (requested) {
+        if (__system_property_set("ctl.stop", "z1_art_overlay")) return 4;
+        if (log >= 0) dprintf(log, "<6>[z1artwatch] overlay stop requested\n");
     }
     return 0;
 }

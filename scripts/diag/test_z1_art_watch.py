@@ -21,8 +21,9 @@ static int __system_property_get(const char *name, char *buf) {
     return sprintf(buf, "%s", answer);
 }
 static int __system_property_set(const char *name, const char *value) {
-    assert(!strcmp(name,"ctl.restart") && !strcmp(value,"bootanim"));
-    assert(mode && frame == (switches ? 4 : 2));
+    assert(!strcmp(value,"z1_art_overlay"));
+    assert(!strcmp(name, switches ? "ctl.stop" : "ctl.start"));
+    assert(mode && frame == (switches ? (mode==2 ? 6 : 4) : 2));
     switches++;
     return 0;
 }
@@ -57,7 +58,7 @@ int main(void) {
         switches=frame=0;
         sample_frame();
         assert(watcher()==0);
-        assert(switches==(mode==0 ? 0 : mode==1 ? 2 : 1));
+        assert(switches==(mode==0 ? 0 : 2));
     }
 }
 '''
