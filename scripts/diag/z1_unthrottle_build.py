@@ -220,6 +220,28 @@ def patch_pm_guard(text):
         elif [ "${_sag:-0}" = 1 ]; then
             if [ "$_vbat" -ge 3580000 ]; then'''
     )
+    text = replace_once(
+        text,
+        '                    if [ "$_vbat" -lt 3450000 ]; then _offline_low=1; fi ;;',
+        '                    if [ "$_vbat" -lt 3350000 ]; then _offline_low=1; fi ;;',
+    )
+    text = replace_once(
+        text,
+        '''    elif [ "$_source" = fault ] && [ "$_ac_online" = 1 ] &&
+         [ "$_valid" = 1 ] && [ "$_vbat" -lt 3350000 ] && fault_stopped; then''',
+        '''    elif [ "$_source" = fault ] && [ "$_ac_online" = 1 ] &&
+         [ "$_valid" = 1 ] && [ "$_vbat" -lt 3250000 ] && fault_stopped; then''',
+    )
+    text = replace_once(
+        text,
+        '    if [ "$_vbat" -lt 3350000 ]; then\n        _critical_count=$((_critical_count + 1))',
+        '    if [ "$_vbat" -lt 3250000 ]; then\n        _critical_count=$((_critical_count + 1))',
+    )
+    text = replace_once(
+        text,
+        '            if ! read_battery || [ "$_vbat" -ge 3350000 ] ||',
+        '            if ! read_battery || [ "$_vbat" -ge 3250000 ] ||',
+    )
     return text
 
 
