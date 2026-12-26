@@ -45,7 +45,7 @@ NEW_HEADROOM = '''headroom_ok() {
     [ "$_phase" = desktop ] && [ "$_display" = active ] && [ "$_off_ticks" = 0 ] &&
         [ "$_next_mode" = battery_high ] && [ "$_max" = 1001000 ] || return 1
     if [ "$_source" = charging ]; then
-        [ "$_vbat" -ge 3680000 ] && [ "$_vbat" -lt 4250000 ] || return 1
+        [ "$_vbat" -ge 3950000 ] && [ "$_vbat" -lt 4250000 ] || return 1
     elif [ "$_source" = battery ]; then
         [ "$_stable" -ge 3 ] && [ "$_vbat" -ge 3780000 ] && [ "$_vbat" -lt 4350000 ] || return 1
     else
@@ -139,16 +139,23 @@ def patch_pm_guard(text):
         _next_mode=battery_low
         return
     fi
-    if [ "$_phase" = boot ] || [ "$_stable" -lt 2 ]; then return; fi
     if [ "$_source" = charging ]; then
-        if [ "$_vbat" -ge 3620000 ] ||
-             { [ "$_z1_pm_mode" = battery_high ] && [ "$_vbat" -ge 3560000 ]; }; then
+        if [ "$_vbat" -lt 3750000 ]; then
+            _stable=0
+            _next_mode=battery_low
+            return
+        fi
+        if [ "$_phase" = boot ] || [ "$_stable" -lt 2 ]; then return; fi
+        if [ "$_vbat" -ge 3920000 ] ||
+             { [ "$_z1_pm_mode" = battery_high ] && [ "$_vbat" -ge 3850000 ]; }; then
             _next_mode=battery_high
         fi
-    elif [ "$_source" = battery ] &&
-         { [ "$_vbat" -ge 3620000 ] ||
-           { [ "$_z1_pm_mode" = battery_high ] && [ "$_vbat" -ge 3560000 ]; }; }; then
-        _next_mode=battery_high
+    elif [ "$_source" = battery ]; then
+        if [ "$_phase" = boot ] || [ "$_stable" -lt 2 ]; then return; fi
+        if [ "$_vbat" -ge 3620000 ] ||
+           { [ "$_z1_pm_mode" = battery_high ] && [ "$_vbat" -ge 3560000 ]; }; then
+            _next_mode=battery_high
+        fi
     fi'''
     )
     text = replace_once(
