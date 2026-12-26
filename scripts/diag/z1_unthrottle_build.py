@@ -4,7 +4,9 @@ Based on out/z1_supply_20261215_173541/pair2/boot.img so the VCN28-matched
 z1_linux7_radio_init.sh remains identical for the already-flashed system.img.
 """
 from pathlib import Path
+import subprocess
 import sys
+import tempfile
 from z1_interactive import (change_end, contents, cpio, make_image, repack,
                             replace_once, require, sha, split_boot)
 
@@ -324,6 +326,143 @@ done'''
     )
 
 
+def patch_usb_debug_rc():
+    return '''# Z1 boot USB gadget: MTP + passwordless boot-time ADB over configfs functionfs.
+on post-fs-data
+    mkdir /data/misc/adb 02750 system shell
+    restorecon_recursive /data/misc/adb
+    mkdir /config/usb_gadget/g1 0770 root root
+    write /config/usb_gadget/g1/idVendor 0x18d1
+    write /config/usb_gadget/g1/idProduct 0x4ee2
+    mkdir /config/usb_gadget/g1/strings/0x409 0770 root root
+    write /config/usb_gadget/g1/strings/0x409/serialnumber Z1A9USB
+    write /config/usb_gadget/g1/strings/0x409/manufacturer JBO
+    write /config/usb_gadget/g1/strings/0x409/product Z1
+    mkdir /config/usb_gadget/g1/configs/b.1 0770 root root
+    mkdir /config/usb_gadget/g1/configs/b.1/strings/0x409 0770 root root
+    write /config/usb_gadget/g1/configs/b.1/strings/0x409/configuration mtp_adb
+    mkdir /config/usb_gadget/g1/functions/ffs.adb 0770 root root
+    mkdir /config/usb_gadget/g1/functions/ffs.mtp 0770 root root
+    mkdir /dev/usb-ffs 0755 root root
+    mkdir /dev/usb-ffs/adb 0770 shell shell
+    mount functionfs adb /dev/usb-ffs/adb uid=2000,gid=2000,rmode=0770,fmode=0660
+    mkdir /dev/usb-ffs/mtp 0770 mtp mtp
+    mount functionfs mtp /dev/usb-ffs/mtp uid=1024,gid=1024,rmode=0770,fmode=0660
+    setprop sys.usb.configfs 1
+    setprop sys.usb.ffs.ready 0
+
+# Default to mtp,adb on first boot with this image; preserve later user choices.
+on property:ro.persistent_properties.ready=true && property:ro.secure=1
+    setprop service.adb.tcp.port 0
+    exec u:r:init:s0 root root -- /system/bin/sh -c "getprop persist.z1.usb.migrated_v2 | grep -qx 1 || { setprop persist.sys.usb.config mtp,adb && setprop persist.z1.usb.migrated_v2 1; }"
+    setprop sys.usb.config ${persist.sys.usb.config}
+    exec u:r:init:s0 root root -- /system/bin/sh -c "cd /sys/class/udc && [ -d musb-hdrc.*.auto ] && [ -e /dev/usb-ffs/adb/ep0 ] && setprop sys.usb.controller \\"$(echo musb-hdrc.*.auto)\\" && setprop sys.z1.ffs.mounted 1"
+
+service adbd /system/bin/adbd
+    class core
+    socket adbd stream 660 system system
+    disabled
+    seclabel u:r:adbd:s0
+
+on property:sys.usb.config=adb && property:sys.z1.ffs.mounted=1
+    setprop service.adb.tcp.port 0
+    start adbd
+
+on property:sys.usb.ffs.ready=1 && property:sys.usb.config=adb && property:sys.z1.ffs.mounted=1 && property:init.svc.adbd=running
+    write /config/usb_gadget/g1/idProduct 0x4ee7
+    write /config/usb_gadget/g1/configs/b.1/strings/0x409/configuration adb
+    rm /config/usb_gadget/g1/configs/b.1/f1
+    rm /config/usb_gadget/g1/configs/b.1/f2
+    symlink /config/usb_gadget/g1/functions/ffs.adb /config/usb_gadget/g1/configs/b.1/f1
+    write /config/usb_gadget/g1/UDC ${sys.usb.controller}
+    exec u:r:init:s0 root root -- /system/bin/sh -c "cd /sys/class/udc && ctrl=\\"$(echo musb-hdrc.*.auto)\\" && grep -Fxq \\"$ctrl\\" /config/usb_gadget/g1/UDC && setprop sys.usb.state adb"
+
+on property:sys.usb.config=mtp && property:sys.z1.ffs.mounted=1
+    stop adbd
+    write /config/usb_gadget/g1/idProduct 0x4ee1
+    write /config/usb_gadget/g1/configs/b.1/strings/0x409/configuration mtp
+    rm /config/usb_gadget/g1/configs/b.1/f1
+    rm /config/usb_gadget/g1/configs/b.1/f2
+    symlink /config/usb_gadget/g1/functions/ffs.mtp /config/usb_gadget/g1/configs/b.1/f1
+    write /config/usb_gadget/g1/UDC ${sys.usb.controller}
+    exec u:r:init:s0 root root -- /system/bin/sh -c "cd /sys/class/udc && ctrl=\\"$(echo musb-hdrc.*.auto)\\" && grep -Fxq \\"$ctrl\\" /config/usb_gadget/g1/UDC && setprop sys.usb.state mtp"
+
+on property:sys.usb.config=mtp,adb && property:sys.z1.ffs.mounted=1
+    setprop service.adb.tcp.port 0
+    start adbd
+
+on property:sys.usb.ffs.ready=1 && property:sys.usb.config=mtp,adb && property:sys.z1.ffs.mounted=1 && property:init.svc.adbd=running
+    write /config/usb_gadget/g1/idProduct 0x4ee2
+    write /config/usb_gadget/g1/configs/b.1/strings/0x409/configuration mtp_adb
+    rm /config/usb_gadget/g1/configs/b.1/f1
+    rm /config/usb_gadget/g1/configs/b.1/f2
+    symlink /config/usb_gadget/g1/functions/ffs.mtp /config/usb_gadget/g1/configs/b.1/f1
+    symlink /config/usb_gadget/g1/functions/ffs.adb /config/usb_gadget/g1/configs/b.1/f2
+    write /config/usb_gadget/g1/UDC ${sys.usb.controller}
+    exec u:r:init:s0 root root -- /system/bin/sh -c "cd /sys/class/udc && ctrl=\\"$(echo musb-hdrc.*.auto)\\" && grep -Fxq \\"$ctrl\\" /config/usb_gadget/g1/UDC && setprop sys.usb.state mtp,adb"
+
+on property:sys.usb.config=none && property:sys.z1.ffs.mounted=1
+    exec u:r:init:s0 root root -- /system/bin/sh -c "echo > /config/usb_gadget/g1/UDC"
+    stop adbd
+    setprop sys.usb.ffs.ready 0
+    rm /config/usb_gadget/g1/configs/b.1/f1
+    rm /config/usb_gadget/g1/configs/b.1/f2
+    setprop sys.usb.state none
+
+on property:init.svc.adbd=stopped
+    setprop sys.usb.ffs.ready 0
+
+on property:init.svc.adbd=restarting
+    setprop sys.usb.ffs.ready 0
+'''
+
+
+def patch_default_prop(text):
+    text = replace_once(text, 'ro.adb.secure=1', 'ro.adb.secure=0')
+    text = replace_once(text, 'persist.sys.usb.config=adb', 'persist.sys.usb.config=mtp,adb')
+    return text
+
+
+def patch_logpersist(text):
+    text = replace_once(
+        text,
+        "    printf '%s\\n' \"$((first + 1))\" > order || return 1",
+        "    printf '%s\\n' \"$((first + 1))\" > order || return 1\n    printf '%s\\n' \"$boot\" > \"$base/LATEST\" && chown 0:2000 \"$base/LATEST\" && chmod 640 \"$base/LATEST\" || true",
+    )
+    text = replace_once(
+        text,
+        '    timeout 300 logcat -b all -v threadtime | awk "$redact"\'',
+        '    logcat -b all -v threadtime | awk "$redact"\'',
+    )
+    text = replace_once(
+        text,
+        '''    if [ $((tick % 60)) -eq 0 ]; then
+        dmesg | snapshot kernel.latest 262144
+        crashes
+    fi
+    tick=$((tick+1))
+    [ "$tick" -lt 300 ] || exit 0''',
+        '''    if [ $((tick % 30)) -eq 0 ]; then
+        dmesg | snapshot kernel.latest 262144
+        crashes
+    fi
+    tick=$((tick+1))''',
+    )
+    return text
+
+
+def patch_dtb_otg(dtb):
+    with tempfile.NamedTemporaryFile(suffix='.dtb') as f:
+        f.write(dtb)
+        f.flush()
+        subprocess.run(['fdtput', '-t', 's', f.name, '/soc/usb@11100000', 'dr_mode', 'otg'], check=True)
+        dr_mode = subprocess.check_output(['fdtget', f.name, '/soc/usb@11100000', 'dr_mode'], text=True).strip()
+        require(dr_mode == 'otg', f'expected dr_mode=otg, got {dr_mode}')
+        accdet = subprocess.check_output(['fdtget', f.name, '/sound', 'mediatek,accdet'], text=True).strip()
+        require(accdet != '', 'missing /sound mediatek,accdet')
+        return Path(f.name).read_bytes()
+
+
 def build(base, kernel, sleep_probe, dest):
     raw = base.read_bytes()
     require(sha(raw) == BASE_SHA, 'pair2 base sha mismatch')
@@ -338,6 +477,9 @@ def build(base, kernel, sleep_probe, dest):
         'write /proc/sys/vm/swappiness 100',
         'write /proc/sys/vm/swappiness 60',
     ).encode()
+    default_prop = patch_default_prop(files['default.prop'].decode()).encode()
+    usb_debug_rc = patch_usb_debug_rc().encode()
+    logpersist = patch_logpersist(files['z1_logpersist.sh'].decode()).encode()
     probe_bin = sleep_probe.read_bytes()
     require(probe_bin != files['z1_sleep_probe'], 'sleep probe unchanged')
     edits = {
@@ -345,10 +487,14 @@ def build(base, kernel, sleep_probe, dest):
         'z1_stagger_boot.sh': stagger,
         'z1_reset_probe.sh': reset_probe,
         'init.z1.rc': init_rc,
+        'default.prop': default_prop,
+        'init.z1.usb_debug.rc': usb_debug_rc,
+        'z1_logpersist.sh': logpersist,
         'z1_sleep_probe': probe_bin,
     }
     new = repack(root, dest, edits, {})
     dtb, end = change_end(dt, root, new)
+    dtb = patch_dtb_otg(dtb)
     (dest / 'mt6572-z1.dtb').write_bytes(dtb)
     zimage = kernel.read_bytes()
     require(zimage != old, 'zImage unchanged')
