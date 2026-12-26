@@ -185,10 +185,24 @@ def patch_pm_guard(text):
     # Poll less often on blank. Keep checking the actual parameter so
     # a failed write or a reloaded touch module recovers on the next pass.
     _touch=/sys/module/z1_cst836u/parameters/poll_ms
-    _interval=10
+    _interval=8
     if [ "$_display" = blank ]; then _interval=100; fi
     if [ -w "$_touch" ] && IFS= read -r _cur < "$_touch" && [ "$_cur" != "$_interval" ]; then
         checked_write "$_touch" "$_interval" || :
+    fi
+    _gpu_min=/sys/class/devfreq/13010000.gpu/min_freq
+    _want_gmin=26000000
+    if [ "$_display" = active ] && [ "$_phase" = desktop ] && [ "${_sag:-0}" != 1 ]; then
+        _want_gmin=416000000
+    fi
+    if [ -w "$_gpu_min" ] && IFS= read -r _cur < "$_gpu_min" && [ "$_cur" != "$_want_gmin" ]; then
+        printf '%s\\n' "$_want_gmin" > "$_gpu_min" 2>/dev/null || :
+    fi
+    _su_rl=/sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us
+    _want_rl=2000
+    if [ "$_display" = blank ]; then _want_rl=20000; fi
+    if [ -w "$_su_rl" ] && IFS= read -r _cur < "$_su_rl" && [ "$_cur" != "$_want_rl" ]; then
+        printf '%s\\n' "$_want_rl" > "$_su_rl" 2>/dev/null || :
     fi
     if [ "$_display" != "$_last_display" ]; then
         log "display=$_display cpu_limit=$_max gpu_poll=$_poll"
@@ -198,8 +212,30 @@ def patch_pm_guard(text):
     text = replace_once(text, OLD_HEADROOM, NEW_HEADROOM)
     text = replace_once(
         text,
-        '       [ "$_offline_low" != 0 ] || [ "$_vbat" -lt 3800000 ]; then',
-        '       [ "$_offline_low" != 0 ] || [ "$_vbat" -lt 3500000 ]; then',
+        '''    if [ "$_display" != blank ] || [ "$_ac_online" != 0 ] ||
+       [ "$_source" != battery ] || [ "$_healthy" != 1 ] ||
+       [ "$_offline_low" != 0 ] || [ "$_vbat" -lt 3800000 ]; then
+        _idle_ticks=0
+        return
+    fi
+    _idle_ticks=$((${_idle_ticks:-0} + 1))
+    if [ "$_idle_ticks" -eq 16 ]; then
+        setprop ctl.start z1_sleep_probe
+    elif [ "$_idle_ticks" -ge 150 ]; then
+        _idle_ticks=0
+    fi''',
+        '''    if [ "$_display" != blank ] || [ "$_ac_online" != 0 ] ||
+       [ "$_source" != battery ] || [ "$_healthy" != 1 ] ||
+       [ "$_offline_low" != 0 ] || [ "$_vbat" -lt 3350000 ]; then
+        _idle_ticks=0
+        return
+    fi
+    _idle_ticks=$((${_idle_ticks:-0} + 1))
+    if [ "$_idle_ticks" -eq 5 ]; then
+        setprop ctl.start z1_sleep_probe
+    elif [ "$_idle_ticks" -ge 15 ]; then
+        _idle_ticks=0
+    fi''',
     )
     text = replace_once(
         text,
@@ -253,9 +289,9 @@ def patch_reset_probe(text):
 done''',
         '''    printf '<5>%s\\n' "$row" >&3
     if IFS= read -r _rb 2>/dev/null < /sys/class/leds/lcd-backlight/display_blank && [ "$_rb" = 1 ]; then
-        sleep 10
+        sleep 30
     else
-        sleep 1
+        sleep 5
     fi
 done'''
     )
@@ -270,12 +306,18 @@ def build(base, kernel, sleep_probe, dest):
     pm_guard = patch_pm_guard(files['z1_pm_guard.sh'].decode()).encode()
     stagger = replace_once(files['z1_stagger_boot.sh'].decode(), OLD_STAGGER, NEW_STAGGER).encode()
     reset_probe = patch_reset_probe(files['z1_reset_probe.sh'].decode()).encode()
+    init_rc = replace_once(
+        files['init.z1.rc'].decode(),
+        'write /proc/sys/vm/swappiness 100',
+        'write /proc/sys/vm/swappiness 60',
+    ).encode()
     probe_bin = sleep_probe.read_bytes()
     require(probe_bin != files['z1_sleep_probe'], 'sleep probe unchanged')
     edits = {
         'z1_pm_guard.sh': pm_guard,
         'z1_stagger_boot.sh': stagger,
         'z1_reset_probe.sh': reset_probe,
+        'init.z1.rc': init_rc,
         'z1_sleep_probe': probe_bin,
     }
     new = repack(root, dest, edits, {})

@@ -54,7 +54,7 @@ static bool ready(void)
 {
     char diag[768];
     long uv = number(PSU "battery/voltage_now");
-    return uv >= 3500000 && uv <= 4350000 &&
+    return uv >= 3350000 && uv <= 4350000 &&
         equals(PSU "battery/present", "1") && equals(BLANK, "1") &&
         equals(POWER "mem_sleep", "[s2idle]") &&
         equals(ROOT "/sys/class/rtc/rtc0/device/power/wakeup", "enabled") &&
@@ -111,10 +111,10 @@ static bool window(int seconds)
         return false;
     }
     struct pollfd p = {.fd = fd, .events = POLLIN};
-    for (int i = 0; i < 20; ++i) {
+    for (int i = 0; i < 50; ++i) {
         if (poll(&p, 1, 200) != 0 || number(STATS "success") != ok ||
             number(STATS "fail") != fail || !equals(BLANK, "1") ||
-            !equals(PSU "usb/online", "0") || !equals(POWER "wake_lock", "")) break;
+            !equals(PSU "usb/online", "0")) break;
     }
     bool locked = guard(POWER "wake_lock");
     bool alarm_seen = poll(&p, 1, 0) == 1 && (p.revents & POLLIN);
