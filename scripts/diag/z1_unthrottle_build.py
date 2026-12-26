@@ -45,7 +45,20 @@ NEW_HEADROOM = '''headroom_ok() {
     [ "$_phase" = desktop ] && [ "$_display" = active ] && [ "$_off_ticks" = 0 ] &&
         [ "$_next_mode" = battery_high ] && [ "$_max" = 1001000 ] || return 1
     if [ "$_source" = charging ]; then
-        [ "$_vbat" -ge 3950000 ] && [ "$_vbat" -lt 4250000 ] || return 1
+        _ir_mohm=250
+        for _pair in $_diag; do
+            case $_pair in
+                est_ir_mohm=*) _ir_mohm=${_pair#*=} ;;
+            esac
+        done
+        case $_ir_mohm in ''|*[!0-9]*) _ir_mohm=250 ;; esac
+        [ "$_ir_mohm" -ge 120 ] || _ir_mohm=120
+        [ "$_ir_mohm" -le 1200 ] || _ir_mohm=1200
+        _ir_uv=$((_ir_mohm * 450))
+        [ "$_ir_uv" -le 350000 ] || _ir_uv=350000
+        _hr_floor=$((3680000 + _ir_uv))
+        [ "$_hr_floor" -le 4030000 ] || _hr_floor=4030000
+        [ "$_vbat" -ge "$_hr_floor" ] && [ "$_vbat" -lt 4250000 ] || return 1
     elif [ "$_source" = battery ]; then
         [ "$_stable" -ge 3 ] && [ "$_vbat" -ge 3780000 ] && [ "$_vbat" -lt 4350000 ] || return 1
     else
@@ -140,14 +153,28 @@ def patch_pm_guard(text):
         return
     fi
     if [ "$_source" = charging ]; then
-        if [ "$_vbat" -lt 3750000 ]; then
+        _ir_mohm=250
+        for _pair in $_diag; do
+            case $_pair in
+                est_ir_mohm=*) _ir_mohm=${_pair#*=} ;;
+            esac
+        done
+        case $_ir_mohm in ''|*[!0-9]*) _ir_mohm=250 ;; esac
+        [ "$_ir_mohm" -ge 120 ] || _ir_mohm=120
+        [ "$_ir_mohm" -le 1200 ] || _ir_mohm=1200
+        _ir_uv=$((_ir_mohm * 450))
+        [ "$_ir_uv" -le 350000 ] || _ir_uv=350000
+        _c_low=$((3500000 + _ir_uv))
+        _c_hi=$((3620000 + _ir_uv))
+        _c_hys=$((3560000 + _ir_uv))
+        if [ "$_vbat" -lt "$_c_low" ]; then
             _stable=0
             _next_mode=battery_low
             return
         fi
         if [ "$_phase" = boot ] || [ "$_stable" -lt 2 ]; then return; fi
-        if [ "$_vbat" -ge 3920000 ] ||
-             { [ "$_z1_pm_mode" = battery_high ] && [ "$_vbat" -ge 3850000 ]; }; then
+        if [ "$_vbat" -ge "$_c_hi" ] ||
+             { [ "$_z1_pm_mode" = battery_high ] && [ "$_vbat" -ge "$_c_hys" ]; }; then
             _next_mode=battery_high
         fi
     elif [ "$_source" = battery ]; then
