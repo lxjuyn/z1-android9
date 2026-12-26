@@ -54,7 +54,7 @@ static bool ready(void)
 {
     char diag[768];
     long uv = number(PSU "battery/voltage_now");
-    return uv >= 3800000 && uv <= 4200000 &&
+    return uv >= 3500000 && uv <= 4350000 &&
         equals(PSU "battery/present", "1") && equals(BLANK, "1") &&
         equals(POWER "mem_sleep", "[s2idle]") &&
         equals(ROOT "/sys/class/rtc/rtc0/device/power/wakeup", "enabled") &&

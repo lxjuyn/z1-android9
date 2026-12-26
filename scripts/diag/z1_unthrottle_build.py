@@ -1,0 +1,267 @@
+"""Build Z1 unthrottled charging, smoothness, and s2idle power-saving boot.img.
+
+Based on out/z1_supply_20261215_173541/pair2/boot.img so the VCN28-matched
+z1_linux7_radio_init.sh remains identical for the already-flashed system.img.
+"""
+from pathlib import Path
+import sys
+from z1_interactive import (change_end, contents, cpio, make_image, repack,
+                            replace_once, require, sha, split_boot)
+
+BASE_SHA = '25e89228cbaf5e12afc230d340ac746ddf784930a18af2b496fb5d5bc030bdb9'
+
+OLD_HEADROOM = '''headroom_ok() {
+    [ "$_phase" = desktop ] && [ "$_display" = active ] && [ "$_off_ticks" = 0 ] &&
+        [ "$_next_mode" = battery_high ] && [ "$_max" = 1001000 ] &&
+        [ "$_source" = charging ] && [ "$_stable" -ge 4 ] &&
+        [ "$_vbat" -ge 3850000 ] && [ "$_vbat" -lt 4150000 ] || return 1
+    case " $_diag " in
+        *" calibrated=1 "*" esr_grade=good two_wire=0 "*) ;;
+        *) return 1 ;;
+    esac
+    # No driver permission, no boost. A QoS cap may still override this.
+    case " $_diag " in
+        *" cpu_budget_khz=1300000 "*) ;;
+        *) return 1 ;;
+    esac
+    _die= _pmic= _elapsed=
+    for _pair in $_diag; do
+        case $_pair in
+            cpu_mc=*) _die=${_pair#*=} ;;
+            pmic_mc=*) _pmic=${_pair#*=} ;;
+            charge_ms=*) _elapsed=${_pair#*=} ;;
+        esac
+    done
+    IFS= read -r _ntc < "$_usb/temp" || return 1
+    for _val in "$_ntc" "$_die" "$_pmic" "$_elapsed"; do
+        case $_val in ''|*[!0-9]*|0*|??????????*) return 1 ;; esac
+    done
+    [ "$_ntc" -gt 120 ] && [ "$_ntc" -lt 350 ] &&
+        [ "$_die" -lt 55000 ] && [ "$_pmic" -lt 48000 ] &&
+        [ "$_elapsed" -gt "$_last_charge_ms" ]
+}'''
+
+NEW_HEADROOM = '''headroom_ok() {
+    [ "$_phase" = desktop ] && [ "$_display" = active ] && [ "$_off_ticks" = 0 ] &&
+        [ "$_next_mode" = battery_high ] && [ "$_max" = 1001000 ] || return 1
+    if [ "$_source" = charging ]; then
+        [ "$_vbat" -ge 3680000 ] && [ "$_vbat" -lt 4250000 ] || return 1
+    elif [ "$_source" = battery ]; then
+        [ "$_stable" -ge 3 ] && [ "$_vbat" -ge 3780000 ] && [ "$_vbat" -lt 4350000 ] || return 1
+    else
+        return 1
+    fi
+    # Follow kernel cpu_budget_khz=1300000 permission; remove dead esr_grade gate.
+    case " $_diag " in
+        *" cpu_budget_khz=1300000 "*) ;;
+        *) return 1 ;;
+    esac
+    _die= _pmic= _elapsed=
+    for _pair in $_diag; do
+        case $_pair in
+            cpu_mc=*) _die=${_pair#*=} ;;
+            pmic_mc=*) _pmic=${_pair#*=} ;;
+            charge_ms=*) _elapsed=${_pair#*=} ;;
+        esac
+    done
+    IFS= read -r _ntc < "$_usb/temp" || return 1
+    for _val in "$_ntc" "$_die" "$_pmic"; do
+        case $_val in ''|*[!0-9]*|0*|??????????*) return 1 ;; esac
+    done
+    [ "$_ntc" -gt 120 ] && [ "$_ntc" -lt 380 ] &&
+        [ "$_die" -lt 58000 ] && [ "$_pmic" -lt 50000 ]
+}'''
+
+OLD_STAGGER = '''log "wave 1: 6620_launcher + radio finish"
+setprop ctl.start z1_6620 || true
+nice -n 19 /system/bin/sh /z1_radio_finish.sh >/dev/null 2>&1 || true'''
+
+NEW_STAGGER = '''log "wave 1: 6620_launcher + radio finish"
+_stagger_cap=
+_stagger_online=
+_stagger_vbat=
+IFS= read -r _stagger_online 2>/dev/null < /sys/class/power_supply/usb/online || _stagger_online=1
+IFS= read -r _stagger_vbat 2>/dev/null < /sys/class/power_supply/battery/voltage_now || _stagger_vbat=4000000
+case $_stagger_vbat in ''|*[!0-9]*) _stagger_vbat=4000000 ;; esac
+if [ "$_stagger_online" = 0 ] && [ "$_stagger_vbat" -lt 3580000 ] &&
+   [ -w /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq ]; then
+    IFS= read -r _stagger_cap 2>/dev/null < /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq || _stagger_cap=
+    printf '806000\\n' > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
+    log "low-battery wave 1 CPU cap 806000 (vbat=$_stagger_vbat)"
+fi
+setprop ctl.start z1_6620 || true
+nice -n 19 /system/bin/sh /z1_radio_finish.sh >/dev/null 2>&1 || true
+if [ -n "$_stagger_cap" ] && [ "$_stagger_cap" -gt 806000 ] &&
+   [ -w /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq ]; then
+    printf '%s\\n' "$_stagger_cap" > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
+fi'''
+
+
+def patch_pm_guard(text):
+    text = replace_once(
+        text,
+        '''    if [ "$_vbat" -lt 3680000 ] || [ "$_healthy" != 1 ] || [ "$_source" != "$_prev_source" ] ||
+       [ $((_prev_uv - _vbat)) -ge 150000 ]; then
+        _stable=0
+    elif [ "$_stable" -lt 6 ]; then
+        _stable=$((_stable + 1))
+    fi
+    _prev_source=$_source
+    _prev_uv=$_vbat
+    if [ "$_vbat" -lt 3620000 ] ||
+       { [ "$_z1_pm_mode" = battery_low ] && [ "$_vbat" -lt 3670000 ]; }; then
+        _stable=0
+        _next_mode=battery_low
+        return
+    fi
+    if [ "$_phase" = boot ] || [ "$_stable" -lt 2 ]; then return; fi
+    if [ "$_source" = charging ]; then
+        if [ "$_vbat" -ge 3750000 ] ||
+             { [ "$_z1_pm_mode" = battery_high ] && [ "$_vbat" -ge 3680000 ]; }; then
+            _next_mode=battery_high
+        fi
+    elif [ "$_source" = battery ] &&
+         { [ "$_vbat" -ge 3800000 ] ||
+           { [ "$_z1_pm_mode" = battery_high ] && [ "$_vbat" -ge 3750000 ]; }; }; then
+        _next_mode=battery_high
+    fi''',
+        '''    if [ "$_vbat" -lt 3560000 ] || [ "$_healthy" != 1 ] || [ "$_source" != "$_prev_source" ] ||
+       [ $((_prev_uv - _vbat)) -ge 150000 ]; then
+        _stable=0
+    elif [ "$_stable" -lt 6 ]; then
+        _stable=$((_stable + 1))
+    fi
+    _prev_source=$_source
+    _prev_uv=$_vbat
+    if [ "$_vbat" -lt 3500000 ] ||
+       { [ "$_z1_pm_mode" = battery_low ] && [ "$_vbat" -lt 3560000 ]; }; then
+        _stable=0
+        _next_mode=battery_low
+        return
+    fi
+    if [ "$_phase" = boot ] || [ "$_stable" -lt 2 ]; then return; fi
+    if [ "$_source" = charging ]; then
+        if [ "$_vbat" -ge 3620000 ] ||
+             { [ "$_z1_pm_mode" = battery_high ] && [ "$_vbat" -ge 3560000 ]; }; then
+            _next_mode=battery_high
+        fi
+    elif [ "$_source" = battery ] &&
+         { [ "$_vbat" -ge 3620000 ] ||
+           { [ "$_z1_pm_mode" = battery_high ] && [ "$_vbat" -ge 3560000 ]; }; }; then
+        _next_mode=battery_high
+    fi'''
+    )
+    text = replace_once(
+        text,
+        '''    if [ "$_off_ticks" -ge 2 ]; then
+        _display=blank
+        if [ "$_max" -gt 806000 ]; then _max=806000; fi
+        _poll=50
+    fi
+    # Poll less often on blank. Keep checking the actual parameter so
+    # a failed write or a reloaded touch module recovers on the next pass.
+    _touch=/sys/module/z1_cst836u/parameters/poll_ms
+    _interval=10
+    if [ "$_display" = blank ]; then _interval=60; fi
+    if [ -w "$_touch" ] && IFS= read -r _cur < "$_touch" && [ "$_cur" != "$_interval" ]; then
+        checked_write "$_touch" "$_interval" || :
+    fi
+    if [ "$_display" != "$_last_display" ]; then
+        log "display=$_display cpu_limit=$_max gpu_poll=$_poll"
+        _delay=5000
+        if [ "$_display" = blank ]; then _delay=1000; fi''',
+        '''    if [ "$_off_ticks" -ge 2 ]; then
+        _display=blank
+        if [ "$_max" -gt 598000 ]; then _max=598000; fi
+        _poll=100
+    fi
+    # Poll less often on blank. Keep checking the actual parameter so
+    # a failed write or a reloaded touch module recovers on the next pass.
+    _touch=/sys/module/z1_cst836u/parameters/poll_ms
+    _interval=10
+    if [ "$_display" = blank ]; then _interval=100; fi
+    if [ -w "$_touch" ] && IFS= read -r _cur < "$_touch" && [ "$_cur" != "$_interval" ]; then
+        checked_write "$_touch" "$_interval" || :
+    fi
+    if [ "$_display" != "$_last_display" ]; then
+        log "display=$_display cpu_limit=$_max gpu_poll=$_poll"
+        _delay=5000
+        if [ "$_display" = blank ]; then _delay=500; fi'''
+    )
+    text = replace_once(text, OLD_HEADROOM, NEW_HEADROOM)
+    text = replace_once(
+        text,
+        '       [ "$_offline_low" != 0 ] || [ "$_vbat" -lt 3800000 ]; then',
+        '       [ "$_offline_low" != 0 ] || [ "$_vbat" -lt 3500000 ]; then',
+    )
+    text = replace_once(
+        text,
+        '''        if [ "$_vbat" -lt 3580000 ] ||
+           { [ "$_vbat" -lt 3650000 ] && [ "$((${_sag_prev:-0} - _vbat))" -ge 150000 ]; }; then
+            if [ "${_sag:-0}" != 1 ]; then
+                log "sag previous=${_sag_prev:-0} now=$_vbat source=$_source"
+            fi
+            _sag=1 _good_ticks=0 _stable=0 _recover=0
+        elif [ "${_sag:-0}" = 1 ]; then
+            if [ "$_vbat" -ge 3620000 ]; then''',
+        '''        if [ "$_vbat" -lt 3500000 ] ||
+           { [ "$_vbat" -lt 3580000 ] && [ "$((${_sag_prev:-0} - _vbat))" -ge 150000 ]; }; then
+            if [ "${_sag:-0}" != 1 ]; then
+                log "sag previous=${_sag_prev:-0} now=$_vbat source=$_source"
+            fi
+            _sag=1 _good_ticks=0 _stable=0 _recover=0
+        elif [ "${_sag:-0}" = 1 ]; then
+            if [ "$_vbat" -ge 3580000 ]; then'''
+    )
+    return text
+
+
+def patch_reset_probe(text):
+    return replace_once(
+        text,
+        '''    printf '<5>%s\\n' "$row" >&3
+    sleep 1
+done''',
+        '''    printf '<5>%s\\n' "$row" >&3
+    if IFS= read -r _rb 2>/dev/null < /sys/class/leds/lcd-backlight/display_blank && [ "$_rb" = 1 ]; then
+        sleep 10
+    else
+        sleep 1
+    fi
+done'''
+    )
+
+
+def build(base, kernel, sleep_probe, dest):
+    raw = base.read_bytes()
+    require(sha(raw) == BASE_SHA, 'pair2 base sha mismatch')
+    hdr, kh, old, dt, root = split_boot(raw)
+    files = contents(*cpio(root))
+    dest.mkdir(parents=True, exist_ok=False)
+    pm_guard = patch_pm_guard(files['z1_pm_guard.sh'].decode()).encode()
+    stagger = replace_once(files['z1_stagger_boot.sh'].decode(), OLD_STAGGER, NEW_STAGGER).encode()
+    reset_probe = patch_reset_probe(files['z1_reset_probe.sh'].decode()).encode()
+    probe_bin = sleep_probe.read_bytes()
+    require(probe_bin != files['z1_sleep_probe'], 'sleep probe unchanged')
+    edits = {
+        'z1_pm_guard.sh': pm_guard,
+        'z1_stagger_boot.sh': stagger,
+        'z1_reset_probe.sh': reset_probe,
+        'z1_sleep_probe': probe_bin,
+    }
+    new = repack(root, dest, edits, {})
+    dtb, end = change_end(dt, root, new)
+    (dest / 'mt6572-z1.dtb').write_bytes(dtb)
+    zimage = kernel.read_bytes()
+    require(zimage != old, 'zImage unchanged')
+    image = make_image(hdr, kh, zimage, dtb, new)
+    require(len(image) <= 6 * 1024 * 1024 and image.startswith(b'ANDROID!'), 'boot.img layout')
+    path = dest / 'boot.img'
+    path.write_bytes(image)
+    require(split_boot(path.read_bytes())[2:] == (zimage, dtb, new), 'boot.img readback')
+    (dest / 'SHA256SUMS').write_text(sha(image) + '  boot.img\n')
+    print(path, len(image), hex(end), sha(image))
+
+
+if __name__ == '__main__':
+    build(*map(Path, sys.argv[1:]))
